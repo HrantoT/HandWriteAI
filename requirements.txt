@@ -1,0 +1,9 @@
+requests
+beautifulsoup4
+datasets
+pandas
+numpy
+matplotlib
+seaborn
+opencv-python
+Pillow

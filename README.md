@@ -1,0 +1,63 @@
+# HandWrite AI
+
+Handwriting recognition for English text, built as a university machine learning project.
+The goal is to turn a photograph of handwritten text into editable digital text.
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/HrantoT/HandWriteAI/blob/main/notebooks/HandWriteAI_Part1_Colab.ipynb)
+
+
+## Status
+
+| Part | Content | Status |
+|---|---|---|
+| I | Data collection, cleaning, preprocessing, EDA | Done for IAM-line (see notebook) |
+| I | Library of Congress scraping | Attempted, blocked by the site (HTTP 403 / bot check); no data collected |
+| I | Smartphone test set | Not made yet |
+| II | Tesseract, CRNN + BiLSTM + CTC, TrOCR, fine-tuned TrOCR, evaluation | Not started |
+| II | Streamlit app | Not started |
+
+## Data
+
+- **Teklia/IAM-line** (Hugging Face), 10,373 text lines: 6,482 train / 976 validation / 2,915 test. The dataset card lists the MIT licence.
+- The dataset is **not stored in this repository**. `src/scraping.py --collect` downloads it through the Hugging Face `datasets` API.
+- IAM-line has no writer IDs, so writer independence of its splits is unverified. The original IAM website was unreachable when checked, so its licence and registration terms were not verified.
+
+## Repository layout
+
+```
+HandWriteAI/
+  notebooks/HandWriteAI_Part1_Colab.ipynb   Self-contained Part I notebook (runs in Google Colab)
+  src/
+    scraping.py        source checks + IAM-line download
+    data_cleaning.py   inspection and cleaning
+    preprocessing.py   image preprocessing, line segmentation, vocabulary helpers
+    eda.py             exploratory data analysis charts
+    view_samples.py    figure of flagged / widest / typical lines
+    scrape_loc.py      Library of Congress scraper (blocked by the site so far)
+  requirements.txt
+```
+
+## Run locally
+
+```bash
+python -m venv .venv
+# Windows PowerShell:  .venv\Scripts\Activate.ps1      macOS/Linux:  source .venv/bin/activate
+pip install -r requirements.txt
+
+python src/scraping.py --check
+python src/scraping.py --collect
+python src/data_cleaning.py --clean
+python src/preprocessing.py --run --no-denoise
+python src/eda.py
+```
+
+## Run in Google Colab
+
+Open the notebook with the badge above and choose *Runtime → Run all*. The notebook is self-contained (it installs what it needs and downloads the dataset itself); the scripts in `src/` contain the same code as standalone scripts.
+
+## Key Part I decisions
+
+- Cleaning removes only provably wrong rows (2 of 10,373); everything else is flagged and kept.
+- Vocabulary (79 characters, case preserved) is built from the train split only.
+- CLAHE and denoising are off for IAM lines (measured: CLAHE lowered contrast-to-noise from 15.19 to 9.58; denoising gave +3.7% at a large time cost). Deskew is off because 94.3% of sampled lines are within ±0.5°.
+- Final pipeline: grayscale, horizontal margin crop, resize to height 64 with a 1,600 px width cap, scaling to [-1, 1].
