@@ -76,6 +76,8 @@ HandWriteAI/                      <- repo root (the parent folder only holds set
       vocab.json, cleaning_report.json
       eda/                        EDA charts + eda_summary.txt
   models/                         (git-ignored) trained weights go here
+  tests/
+    test_scrape_wikisource.py     22 mocked tests for scrape_wikisource.py (no network, temp folders only)
 ```
 
 ## Commands (PowerShell, from the repo root, venv active)
@@ -105,6 +107,8 @@ python src/scrape_wikisource.py --find "handwritten" --contact <contact>        
 python src/scrape_wikisource.py --collect "Index:<title>" --max-pages 40 --contact <contact>
 python src/scrape_wikisource.py --clean [--min-quality 3]                       # 3 = proofread, 4 = validated
 streamlit run app.py                        # once app.py exists (Part II)
+
+python -m pytest tests -q                   # 22 tests, no network, no writes to dataset/
 ```
 
 Part II scripts (`training.py`, `evaluation.py`, `prediction.py`) have no CLI yet; add their commands here when they are written.
@@ -122,6 +126,7 @@ Part II scripts (`training.py`, `evaluation.py`, `prediction.py`) have no CLI ye
 ## Working conventions
 
 - Do not modify Part I code without asking. Do not change the facts above without asking.
+- Run `python -m pytest tests -q` before every commit that changes `src/scrape_wikisource.py`; commit only if all tests pass, and report the result.
 - Keep scripts runnable both locally and on Colab (paths via `ROOT = Path(__file__).resolve().parents[1]`).
 - Save every metric run (per-model CER, WER, seconds per line, hardware used) to a file under `results/` or similar, so report numbers are traceable.
 - Measure processing time on stated hardware (CPU vs Colab GPU) and never compare times across different hardware without saying so.

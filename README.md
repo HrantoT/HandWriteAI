@@ -58,6 +58,9 @@ python src/scrape_wikisource.py --check --contact <contact>
 python src/scrape_wikisource.py --find "handwritten" --contact <contact>
 python src/scrape_wikisource.py --collect "Index:<title>" --max-pages 40 --contact <contact>
 python src/scrape_wikisource.py --clean
+
+# Run tests (mocked, no network)
+python -m pytest tests -q
 ```
 
 ## Run in Google Colab
