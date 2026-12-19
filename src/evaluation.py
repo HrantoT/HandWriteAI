@@ -223,8 +223,9 @@ def valid_kind(label):
     return bool(m) and m.group(1) in KINDS
 
 
-def save_results(scores, model, dataset, pretrained_or_trained, timing=None, results_dir=None):
-    """Write results/<model>_<dataset>.json and append one row to results/summary.csv."""
+def save_results(scores, model, dataset, pretrained_or_trained, timing=None, results_dir=None, extra=None):
+    """Write results/<model>_<dataset>.json and append one row to results/summary.csv.
+    extra: optional dict merged into the JSON (e.g. training settings and per-epoch log)."""
     if not valid_kind(pretrained_or_trained):
         raise ValueError(f"pretrained_or_trained must be one of {KINDS} (optionally followed by ' (note)'), "
                          f"got {pretrained_or_trained!r}")
@@ -233,7 +234,7 @@ def save_results(scores, model, dataset, pretrained_or_trained, timing=None, res
     timing = timing or {}
     date = timing.get("date", dt.date.today().isoformat())
     payload = {"model": model, "pretrained_or_trained": pretrained_or_trained, "dataset": dataset,
-               "scores": scores, "timing": timing, "date": date}
+               "scores": scores, "timing": timing, "date": date, **(extra or {})}
     safe = lambda s: re.sub(r"[^A-Za-z0-9._-]+", "_", s)
     json_path = results_dir / f"{safe(model)}_{safe(dataset)}.json"
     json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")

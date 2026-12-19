@@ -112,7 +112,18 @@ streamlit run app.py                        # once app.py exists (Part II)
 python -m pytest tests -q                   # 57 tests, no network, no writes to dataset/
 ```
 
-Part II scripts (`training.py`, `evaluation.py`, `prediction.py`) have no CLI yet; add their commands here when they are written.
+Part II commands:
+
+```powershell
+python src/tesseract_baseline.py --split test [--limit N]      # Tesseract (pretrained) on IAM test
+python src/training.py --limit 200 --epochs 2 --out models/crnn_smoke --num-workers 0   # CRNN smoke run (never touches test)
+python src/training.py --out <dir> --resume --no-test          # CRNN from scratch (Colab GPU; checkpoints on Drive)
+python src/training.py --out <dir> --eval-only                 # score best.pt on IAM test -> results/
+python src/merge_results.py <downloaded summary.csv>           # merge Colab results, key = model + dataset
+```
+
+Local torch: the CPU build 2.5.1 (`pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu`);
+newer builds fail to import here because the installed Visual C++ runtime is 14.31. `prediction.py` has no CLI yet.
 
 ## Wikisource notes
 
