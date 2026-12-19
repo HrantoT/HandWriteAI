@@ -12,6 +12,7 @@ Steps (run in this order, from the repo root, venv active):
   python src/scrape_wikisource.py --find "handwritten letters" --contact you@example.com
   python src/scrape_wikisource.py --collect "Index:Some work.pdf" --max-pages 40 --min-quality 3 --contact you@example.com
   python src/scrape_wikisource.py --clean
+  python src/scrape_wikisource.py --manifest     # freeze kept pages -> config/wikisource_test_manifest.csv
 
 Each work is saved in its own folder, dataset/wikisource/<safe_work_name>/ (labels_raw.csv +
 images/), so collecting several works never overwrites earlier ones. --clean reads every work
@@ -29,6 +30,7 @@ for attribution in the report.
 """
 import argparse
 import csv
+import hashlib
 import html
 import json
 import re
@@ -51,20 +53,23 @@ QUALITY_NAMES = {0: "without text", 1: "not proofread", 2: "problematic", 3: "pr
 # 1. Wrappers: keep their content (last argument).
 KEEP_TEMPLATES = {"c", "center", "sc", "smaller", "larger", "x-larger", "xx-larger", "uc", "lc",
                   "nowrap", "right", "r", "left", "u", "bold", "em", "italic", "asc", "dropinitial",
-                  "h", "double underline", "uc block", "strike"}
+                  "h", "double underline", "uc block", "strike", "sup"}
 # 2. Semantic templates whose LAST argument is the written text ({{taxon|Latin|written}},
-#    {{place|link|written}}, {{dated|ISO|written}}); with one argument, that argument.
-TEXT_LAST_TEMPLATES = {"taxon", "place", "dated"}
-# 3. {{SIC|as written|correction}}: keep the FIRST argument (what is on the page).
-TEXT_FIRST_TEMPLATES = {"sic"}
-# 4. Templates that stand for a character on the page.
-CHAR_TEMPLATES = {"longdash": "—"}                          # long dash -> EM DASH
+#    {{place|link|written}}, {{dated|ISO|written}}, {{w|article|shown}}, {{wdl|Q-id|shown}});
+#    with one argument, that argument.
+TEXT_LAST_TEMPLATES = {"taxon", "place", "dated", "w", "wdl"}
+# 3. Keep the FIRST argument (what is on the page): {{SIC|as written|correction}},
+#    {{tooltip|shown text|hover note}}.
+TEXT_FIRST_TEMPLATES = {"sic", "tooltip"}
+# 4. Templates that stand for a character on the page. {{ls}} renders on the page as
+#    <span class="typographic-long-s">ſ</span> (LATIN SMALL LETTER LONG S): "pa{{ls}}s" -> "paſs".
+CHAR_TEMPLATES = {"longdash": "—", "ls": "ſ", "br": "\n"}   # long dash -> EM DASH; br -> line break
 # 5. Kept templates that are blocks on the page: their text goes on its own line.
 BLOCK_TEMPLATES = {"c", "center", "right", "r", "left", "h", "uc block"}
 # 6. Templates that stand for horizontal space: one space.
 SPACE_TEMPLATES = {"gap"}
 # 7. The ONLY templates that may be dropped (layout, no text); replaced by a line break.
-DROP_TEMPLATES = {"nop", "nopt", "c/s", "c/e", "rule"}
+DROP_TEMPLATES = {"nop", "nopt", "c/s", "c/e", "rule", "dhr"}   # dhr: blank vertical space
 # 8. Editorial markers without text: removed, page flagged.
 MARKER_TEMPLATES = {"illegible": "contains_illegible"}
 STRIKE_TEMPLATES = {"strike"}                                    # text kept, flag has_strikethrough
@@ -83,6 +88,7 @@ LEFTOVER_RE = re.compile(r"[{}\[\]|]|&\w+;")                     # real wiki / H
 GLUED_RE = re.compile(r"[a-z][.,;:][A-Z]")                       # "hours.Yrs": words glued by lost markup
 VOCAB_PATH = ROOT / "dataset" / "processed" / "vocab.json"      # 79-char IAM train vocabulary (data_cleaning.py)
 EXCLUDE_PATH = ROOT / "config" / "wikisource_exclude.csv"       # pages excluded by hand: work,page_no,reason
+MANIFEST_PATH = ROOT / "config" / "wikisource_test_manifest.csv"  # frozen list of kept test pages (--manifest)
 
 
 # ------------------------------------------------------------------ API helper
@@ -157,6 +163,8 @@ def strip_templates(text, separators=True):
             if name in TEXT_FIRST_TEMPLATES:
                 if args:
                     return args[0]
+                if name != "sic":
+                    return ""
                 stats["sic"] += 1                                     # bare {{sic}}: like "[sic]"
                 return ""
             if name in KEEP_TEMPLATES and args:
@@ -593,6 +601,37 @@ def cmd_clean(min_level):
     print(json.dumps(report, indent=2))
 
 
+MANIFEST_FIELDS = ["work", "page_no", "title", "revid", "image_file", "image_sha256", "flags", "chars"]
+
+
+def cmd_manifest(path=None):
+    """Freeze the test set: one row per kept page of labels_clean.csv with the revision id, the
+    image file and its SHA-256, the flags and the number of characters of text_oneline."""
+    path = Path(path or MANIFEST_PATH)
+    src = OUT / "labels_clean.csv"
+    if not src.exists():
+        sys.exit(f"{src} not found: run --clean first.")
+    csv.field_size_limit(10**8)
+    with open(src, encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    out = []
+    for r in rows:
+        img = OUT / r["image_file"] if r["image_file"] else None
+        if img is None or not img.is_file():
+            sys.exit(f"image missing for {r['title']}: {img}")
+        out.append({"work": r["work"], "page_no": r["page_no"], "title": r["title"], "revid": r["revid"],
+                    "image_file": r["image_file"],
+                    "image_sha256": hashlib.sha256(img.read_bytes()).hexdigest(),
+                    "flags": r["flags"], "chars": len(r["text_oneline"])})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=MANIFEST_FIELDS, lineterminator="\n")
+        w.writeheader()
+        w.writerows(out)
+    print(f"manifest: {len(out)} pages, {sum(r['chars'] for r in out)} chars -> {path}")
+    return path
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--contact", default="unknown@example.com", help="your e-mail, put in the User-Agent")
@@ -601,10 +640,13 @@ def main():
     ap.add_argument("--collect", metavar="INDEX_TITLE")
     ap.add_argument("--max-pages", type=int, default=40)
     ap.add_argument("--clean", action="store_true")
+    ap.add_argument("--manifest", action="store_true", help="write config/wikisource_test_manifest.csv from labels_clean.csv")
     ap.add_argument("--min-quality", type=int, default=3, help="--collect and --clean: 3 = proofread (default), 4 = validated")
     a = ap.parse_args()
     if a.clean:
         return cmd_clean(a.min_quality)
+    if a.manifest:
+        return cmd_manifest()
     if a.contact == "unknown@example.com":
         print("Tip: pass --contact your@email so Wikimedia can reach you if needed.")
     s = make_session(a.contact)

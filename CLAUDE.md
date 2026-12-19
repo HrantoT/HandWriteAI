@@ -77,7 +77,7 @@ HandWriteAI/                      <- repo root (the parent folder only holds set
       eda/                        EDA charts + eda_summary.txt
   models/                         (git-ignored) trained weights go here
   tests/
-    test_scrape_wikisource.py     51 mocked tests for scrape_wikisource.py (no network, temp folders only)
+    test_scrape_wikisource.py     56 mocked tests for scrape_wikisource.py (no network, temp folders only)
 ```
 
 ## Commands (PowerShell, from the repo root, venv active)
@@ -106,9 +106,10 @@ python src/scrape_wikisource.py --check --contact <contact>
 python src/scrape_wikisource.py --find "handwritten" --contact <contact>        # lists Index: works
 python src/scrape_wikisource.py --collect "Index:<title>" --max-pages 40 [--min-quality 3] --contact <contact>
 python src/scrape_wikisource.py --clean [--min-quality 3]                       # 3 = proofread, 4 = validated
+python src/scrape_wikisource.py --manifest      # freeze kept pages -> config/wikisource_test_manifest.csv (committed)
 streamlit run app.py                        # once app.py exists (Part II)
 
-python -m pytest tests -q                   # 51 tests, no network, no writes to dataset/
+python -m pytest tests -q                   # 56 tests, no network, no writes to dataset/
 ```
 
 Part II scripts (`training.py`, `evaluation.py`, `prediction.py`) have no CLI yet; add their commands here when they are written.
@@ -130,8 +131,8 @@ Part II scripts (`training.py`, `evaluation.py`, `prediction.py`) have no CLI ye
 - Excluded via `config/wikisource_exclude.csv` (`work,page_no,reason`; `page_no` `*` = whole work; rows go to `labels_removed.csv` as `excluded: <reason>`):
   - Laugesen diary, whole work: a typescript, not handwriting. Raw files kept for an optional typed control.
   - Henderson NB1 p1: cover with printed enclosure text.
-- Cleaning keeps text-bearing templates (innermost first): `taxon`/`place`/`dated` -> last argument, `sic` -> first argument (as written), `h`/`uc`/`double underline`/`uc block`/`strike` -> content (`strike` also flags `has_strikethrough`), `longdash` -> em dash. Wiki tables -> one line per row, cells joined by spaces.
-- Whitelist rule: only `nop`, `nopt`, `c/s`, `c/e`, `rule` may be dropped. Any other template is flagged `unknown_template:<name>`, never dropped silently. Add a template to a list in `scrape_wikisource.py` only after checking what it renders.
+- Cleaning keeps text-bearing templates (innermost first): `taxon`/`place`/`dated`/`w`/`wdl` -> last argument (the displayed word), `sic` -> first argument (as written), `tooltip` -> first argument (shown text, not the hover note), `h`/`uc`/`double underline`/`uc block`/`strike`/`sup` -> content (`strike` also flags `has_strikethrough`), `longdash` -> em dash, `br` -> line break, `ls` -> `ſ` (the page renders `<span class="typographic-long-s">ſ</span>`, so `pa{{ls}}s` = "paſs"; ſ is outside the IAM vocabulary). Wiki tables -> one line per row, cells joined by spaces.
+- Whitelist rule: only `nop`, `nopt`, `c/s`, `c/e`, `rule`, `dhr` may be dropped. Any other template is flagged `unknown_template:<name>`, never dropped silently. Add a template to a list in `scrape_wikisource.py` only after checking what it renders.
 - Known label noise in Henderson (transcription differs from the handwriting; counts against any model in CER/WER, mention in the report): colon added in times (`11:30` for "11" with a raised "30"); "1905" written above the line is moved into it (`July 28, 1905.`); "+" written as `and`; inserted words (written above with a caret) are moved into the line.
 - `uc` keeps the original spelling (e.g. `March`), while the page shows capitals; irrelevant while Laugesen is excluded.
 

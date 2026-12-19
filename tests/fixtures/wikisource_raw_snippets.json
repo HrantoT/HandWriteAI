@@ -133,5 +133,85 @@
   "raw": "Heard a {{taxon|Turdus migratorius|robin}} at 11:30 last night.",
   "expected_text": "Heard a robin at 11:30 last night.",
   "expected_flags": []
+ },
+ {
+  "name": "munday_nb05_sup",
+  "source": "Page:John Hill Munday's notebook 05.jpg",
+  "revid": "8804124",
+  "raw": "viz: 1{{sup|st}} Mary, who married a Mr. Geo(g) Giles by whom she had a large family of sons {{sup|Mr Giles died at Bishopstrow}}. 2{{sup|nd}} Priscilla",
+  "expected_text": "viz: 1st Mary, who married a Mr. Geo(g) Giles by whom she had a large family of sons Mr Giles died at Bishopstrow. 2nd Priscilla",
+  "expected_flags": []
+ },
+ {
+  "name": "munday_nb11_wdl_sup",
+  "source": "Page:John Hill Munday's notebook 11.jpg",
+  "revid": "9374193",
+  "raw": "both lived at {{wdl|Q741415|Bruton, Somerset}}.  The former W{{sup|m}} was a sack, harness",
+  "expected_text": "both lived at Bruton, Somerset. The former Wm was a sack, harness",
+  "expected_flags": []
+ },
+ {
+  "name": "munday_nb18_wdl",
+  "source": "Page:John Hill Munday's notebook 18.jpg",
+  "revid": "9423470",
+  "raw": "allocated them by {{wdl|Q458995|Sir Charles Darling}}, the then governor of Western Australia",
+  "expected_text": "allocated them by Sir Charles Darling, the then governor of Western Australia",
+  "expected_flags": []
+ },
+ {
+  "name": "weston_p1_ls_w",
+  "source": "Page:Letter from Anne Warren Weston to Deborah Weston (1842).pdf/1",
+  "revid": "15609609",
+  "raw": "Mi{{ls}}s Shattink spent the afternoon with us &amp; in the evening I went to hear {{w|Wendell Phillips|Wendell}} lecture at Belknap St.",
+  "expected_text": "Miſs Shattink spent the afternoon with us & in the evening I went to hear Wendell lecture at Belknap St.",
+  "expected_flags": []
+ },
+ {
+  "name": "weston_p1_tooltip",
+  "source": "Page:Letter from Anne Warren Weston to Deborah Weston (1842).pdf/1",
+  "revid": "15609609",
+  "raw": "Mr &amp; Mrs {{Tooltip|Loring|Unsure, handwriting is difficult here}}, were Harvey, a Mr &amp; Mrs {{Tooltip|Spooner|Unsure, handwriting is difficult here}} half way transcendental",
+  "expected_text": "Mr & Mrs Loring, were Harvey, a Mr & Mrs Spooner half way transcendental",
+  "expected_flags": []
+ },
+ {
+  "name": "weston_p1_w_ref",
+  "source": "Page:Letter from Anne Warren Weston to Deborah Weston (1842).pdf/1",
+  "revid": "15609609",
+  "raw": "{{w|Repeal Association|Irish Repeal}} meeting. {{w|Charles Dickens|Dickens}},<ref>{{user annotation|http://charlesdickenspage.com/america.html}}</ref>",
+  "expected_text": "Irish Repeal meeting. Dickens,",
+  "expected_flags": []
+ },
+ {
+  "name": "weston_p1_tooltip_staid",
+  "source": "Page:Letter from Anne Warren Weston to Deborah Weston (1842).pdf/1",
+  "revid": "15609609",
+  "raw": "Caroline {{tooltip|staid|stayed}} here all night",
+  "expected_text": "Caroline staid here all night",
+  "expected_flags": []
+ },
+ {
+  "name": "weston_p2_ls",
+  "source": "Page:Letter from Anne Warren Weston to Deborah Weston (1842).pdf/2",
+  "revid": "15609581",
+  "raw": "unle{{ls}}s an angel should specially inform him that it would save his life.",
+  "expected_text": "unleſs an angel should specially inform him that it would save his life.",
+  "expected_flags": []
+ },
+ {
+  "name": "weston_p3_dhr",
+  "source": "Page:Letter from Anne Warren Weston to Deborah Weston (1842).pdf/3",
+  "revid": "15609654",
+  "raw": "doctor here in town. Write &amp; my next will come by more shops. Yours ever AWW.\n{{Dhr}}<noinclude></noinclude>",
+  "expected_text": "doctor here in town. Write & my next will come by more shops. Yours ever AWW.",
+  "expected_flags": []
+ },
+ {
+  "name": "munday_letter_p1_br",
+  "source": "Page:Letter to Mrs. Munday, 22 March 1876, p.1.png",
+  "revid": "14845611",
+  "raw": "{{right|Corner of Abbotsford{{br}}\nArden Street{{br}}\nHotham\n}}\n\nMy dear Mrs Munday,",
+  "expected_text": "Corner of Abbotsford\nArden Street\nHotham\nMy dear Mrs Munday,",
+  "expected_flags": []
  }
 ]

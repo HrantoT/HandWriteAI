@@ -413,7 +413,7 @@ LEFTOVER_TABLE = re.compile(r"\{\||\|\}|\|-|\|\|")
 
 class RealSnippets(unittest.TestCase):
     def test_every_fixture(self):
-        self.assertGreaterEqual(len(FIXTURES), 15)
+        self.assertGreaterEqual(len(FIXTURES), 25)
         for fx in FIXTURES:
             with self.subTest(fx["name"]):
                 clean, info = sw.clean_wikitext(fx["raw"])
@@ -479,7 +479,33 @@ class RealSnippets(unittest.TestCase):
         self.assertIn("place — Ridges", sw.clean_wikitext(self.fx("laugesen_p16_longdash")["raw"])[0])
 
 
+    def test_sup_wdl_w_tooltip_ls_dhr_br(self):        # what the page DISPLAYS
+        c = lambda n: sw.clean_wikitext(self.fx(n)["raw"])[0]
+        self.assertIn("viz: 1st Mary", c("munday_nb05_sup"))                       # {{sup|st}}
+        self.assertIn("sons Mr Giles died at Bishopstrow. 2nd Priscilla", c("munday_nb05_sup"))
+        self.assertIn("lived at Bruton, Somerset. The former Wm was", c("munday_nb11_wdl_sup"))
+        self.assertIn("by Sir Charles Darling, the then", c("munday_nb18_wdl"))
+        self.assertIn("Miſs Shattink", c("weston_p1_ls_w"))                        # {{ls}} -> "ſ" (as rendered)
+        self.assertIn("hear Wendell lecture", c("weston_p1_ls_w"))                 # {{w|article|shown}}
+        self.assertIn("unleſs an angel", c("weston_p2_ls"))
+        self.assertEqual(c("weston_p1_tooltip"), "Mr & Mrs Loring, were Harvey, a Mr & Mrs Spooner half way transcendental")
+        self.assertEqual(c("weston_p1_tooltip_staid"), "Caroline staid here all night")  # shown, not the note
+        self.assertEqual(c("weston_p1_w_ref"), "Irish Repeal meeting. Dickens,")
+        self.assertTrue(c("weston_p3_dhr").endswith("Yours ever AWW."))           # {{Dhr}}: layout only
+        self.assertEqual(c("munday_letter_p1_br").split("\n"),
+                         ["Corner of Abbotsford", "Arden Street", "Hotham", "My dear Mrs Munday,"])
+
+
 class TemplatePolicy(unittest.TestCase):
+    def test_new_templates_not_flagged(self):
+        raw = ("A line with 1{{sup|st}} and {{wdl|Q1|delf dish}} and {{w|X}} and {{tooltip|shown|note}} "
+               "and pa{{ls}}s{{br}}next{{dhr}}{{dhr|2}} end.")
+        clean, info = sw.clean_wikitext(raw)
+        self.assertEqual(clean, "A line with 1st and delf dish and X and shown and paſs\nnext\nend.")
+        self.assertEqual(sw.quality_flags(clean, info, 3, 3), [])
+        self.assertEqual(info["sic_removed"], 0)
+
+
     def test_whitelisted_templates_dropped_without_flag(self):
         clean, info = sw.clean_wikitext("{{c/s}}First line of text{{c/e}}{{nop}}\n{{rule|8em|margin-tb=2em}}Second line{{nopt}}")
         self.assertEqual(clean, "First line of text\nSecond line")
@@ -504,6 +530,43 @@ class TemplatePolicy(unittest.TestCase):
     def test_table_cell_attributes_and_header_cells(self):
         clean, _ = sw.clean_wikitext('{|\n! Item !! Cost\n|-\n| style="x" | Tea || .20\n|}')
         self.assertEqual(clean, "Item Cost\nTea .20")
+
+
+class Manifest(unittest.TestCase):
+    setUp, tearDown, collect = T.setUp, T.tearDown, T.collect
+
+    def test_manifest_one_row_per_kept_page(self):
+        import hashlib
+        self.collect("Index:Letter A.djvu")
+        self.collect("Index:" + MRS, min_quality=3)
+        with redirect_stdout(io.StringIO()):
+            sw.cmd_clean(3)
+            path = sw.cmd_manifest(Path(self.tmp.name) / "manifest.csv")
+        rows = read_csv(path)
+        kept = read_csv(self.out / "labels_clean.csv")
+        self.assertEqual(list(rows[0]), sw.MANIFEST_FIELDS)
+        self.assertEqual([(r["work"], r["page_no"], r["title"], r["revid"]) for r in rows],
+                         [(k["work"], k["page_no"], k["title"], k["revid"]) for k in kept])
+        self.assertEqual(len(rows), 4)                                   # Letter A p1 + Munday 1, 2, 4
+        for r, k in zip(rows, kept):
+            img = self.out / r["image_file"]
+            self.assertEqual(r["image_sha256"], hashlib.sha256(img.read_bytes()).hexdigest())
+            self.assertEqual(int(r["chars"]), len(k["text_oneline"]))
+            self.assertEqual(r["flags"], k["flags"])
+
+    def test_manifest_needs_clean_and_images(self):
+        with self.assertRaises(SystemExit):
+            sw.cmd_manifest(Path(self.tmp.name) / "m.csv")
+        self.collect("Index:Letter A.djvu")
+        with redirect_stdout(io.StringIO()):
+            sw.cmd_clean(3)
+        (self.out / "Letter_A.djvu" / "images" / "p0001.jpg").unlink()
+        with self.assertRaises(SystemExit) as cm:
+            sw.cmd_manifest(Path(self.tmp.name) / "m.csv")
+        self.assertIn("image missing", str(cm.exception))
+
+    def test_manifest_default_path(self):
+        self.assertEqual(sw.MANIFEST_PATH, REPO / "config" / "wikisource_test_manifest.csv")
 
 
 class Exclusions(unittest.TestCase):
