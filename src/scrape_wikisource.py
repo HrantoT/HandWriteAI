@@ -247,6 +247,14 @@ def glue_key(raw, words_new, words_old):
     return m.group(0) if m else ""
 
 
+def _marker_gap(m):
+    """Replacement for an uncertain marker: one space if a space stood before it and a word
+    follows directly ("& (?)ll" -> "& ll"), otherwise nothing (line start/end, punctuation)."""
+    s, end = m.string, m.end()
+    had_space = m.group(0)[:1] in (" ", "\t")
+    return " " if had_space and end < len(s) and s[end].isalnum() else ""
+
+
 def clean_wikitext(raw, separators=True):
     """Wikitext of a Page: page -> (clean_text_with_newlines, info_dict).
     info["glue_fixed"] is True when the separators (block template / space template / block tag)
@@ -277,7 +285,7 @@ def clean_wikitext(raw, separators=True):
     t = html.unescape(t).replace("\u00a0", " ")                           # also turns &#91; &#93; into [ ]
     for rx in (UNCERTAIN_RE, SIC_RE, ILLEGIBLE_RE):                       # remember where markers were
         info["marker_spots"] += [m.group(0).strip() for m in rx.finditer(t)]
-    t, n_uncertain = UNCERTAIN_RE.subn("", t)                             # drop "[?]", keep the word
+    t, n_uncertain = UNCERTAIN_RE.subn(_marker_gap, t)                    # drop "[?]", keep the word
     info["uncertain_reading"] = n_uncertain > 0
     t, info["sic_removed"] = SIC_RE.subn("", t)                           # drop "[sic]", keep the word
     t, n_illegible = ILLEGIBLE_RE.subn("", t)                             # drop "[illegible]" etc.

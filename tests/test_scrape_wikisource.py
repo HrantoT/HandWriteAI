@@ -285,6 +285,12 @@ class Rules(unittest.TestCase):
         self.assertIn("uncertain_reading", flags)
         self.assertNotIn("leftover_markup", flags)
 
+    def test_uncertain_keeps_space_before_glued_word(self):
+        # Weston p3: "&amp; {{Tooltip|(?)ll|...}}" must give "& ll", not "&ll"
+        clean, flags = flags_for("under their own hand &amp; {{Tooltip|(?)ll|Unsure, handwriting is difficult here}} of the day.")
+        self.assertEqual(clean, "under their own hand & ll of the day.")
+        self.assertIn("uncertain_reading", flags)
+
     def test_marker_at_line_start_does_not_join_lines(self):
         clean, _ = flags_for("First line ends here.\n[?] second line starts here.")
         self.assertEqual(clean, "First line ends here.\nsecond line starts here.")

@@ -77,7 +77,7 @@ HandWriteAI/                      <- repo root (the parent folder only holds set
       eda/                        EDA charts + eda_summary.txt
   models/                         (git-ignored) trained weights go here
   tests/
-    test_scrape_wikisource.py     56 mocked tests for scrape_wikisource.py (no network, temp folders only)
+    test_scrape_wikisource.py     57 mocked tests for scrape_wikisource.py (no network, temp folders only)
 ```
 
 ## Commands (PowerShell, from the repo root, venv active)
@@ -109,7 +109,7 @@ python src/scrape_wikisource.py --clean [--min-quality 3]                       
 python src/scrape_wikisource.py --manifest      # freeze kept pages -> config/wikisource_test_manifest.csv (committed)
 streamlit run app.py                        # once app.py exists (Part II)
 
-python -m pytest tests -q                   # 56 tests, no network, no writes to dataset/
+python -m pytest tests -q                   # 57 tests, no network, no writes to dataset/
 ```
 
 Part II scripts (`training.py`, `evaluation.py`, `prediction.py`) have no CLI yet; add their commands here when they are written.
@@ -127,7 +127,7 @@ Part II scripts (`training.py`, `evaluation.py`, `prediction.py`) have no CLI ye
 
 ### Wikisource test set (current state)
 
-- Kept: Henderson Field Notes NB1 (25 pages, handwritten) and Sims Correspondence 1848 (19 pages); 44 pages in all.
+- Kept: 70 pages across 5 works (Sims 19, Henderson NB1 25, Munday notebook 18, Weston 4, Munday letter 4); Laugesen excluded as typescript, Henderson p1 excluded as cover.
 - Excluded via `config/wikisource_exclude.csv` (`work,page_no,reason`; `page_no` `*` = whole work; rows go to `labels_removed.csv` as `excluded: <reason>`):
   - Laugesen diary, whole work: a typescript, not handwriting. Raw files kept for an optional typed control.
   - Henderson NB1 p1: cover with printed enclosure text.
