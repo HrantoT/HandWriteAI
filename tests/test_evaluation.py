@@ -133,5 +133,14 @@ class TimingAndSaving(unittest.TestCase):
         self.assertEqual(rows[0]["n"], "1")
 
 
+class Kinds(unittest.TestCase):
+    def test_kind_with_note(self):
+        self.assertTrue(ev.valid_kind("pretrained"))
+        self.assertTrue(ev.valid_kind("pretrained (released checkpoint, already fine-tuned on IAM by Microsoft)"))
+        self.assertTrue(ev.valid_kind("fine-tuned (from microsoft/trocr-base-stage1)"))
+        for bad in ("pre-trained", "pretrained (", "pretrained note", "pretrained ()", "", None):
+            self.assertFalse(ev.valid_kind(bad), bad)
+
+
 if __name__ == "__main__":
     unittest.main()

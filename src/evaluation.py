@@ -216,10 +216,18 @@ def _fmt_ci(ci):
     return "NA" if ci is None else f"[{ci[0]:.4f},{ci[1]:.4f}]"
 
 
+def valid_kind(label):
+    """True if label is one of KINDS, optionally followed by a note in parentheses,
+    e.g. 'pretrained (released checkpoint, already fine-tuned on IAM by Microsoft)'."""
+    m = re.fullmatch(r"(.+?)(?: \((.+)\))?", label or "")
+    return bool(m) and m.group(1) in KINDS
+
+
 def save_results(scores, model, dataset, pretrained_or_trained, timing=None, results_dir=None):
     """Write results/<model>_<dataset>.json and append one row to results/summary.csv."""
-    if pretrained_or_trained not in KINDS:
-        raise ValueError(f"pretrained_or_trained must be one of {KINDS}, got {pretrained_or_trained!r}")
+    if not valid_kind(pretrained_or_trained):
+        raise ValueError(f"pretrained_or_trained must be one of {KINDS} (optionally followed by ' (note)'), "
+                         f"got {pretrained_or_trained!r}")
     results_dir = Path(results_dir or RESULTS_DIR)
     results_dir.mkdir(parents=True, exist_ok=True)
     timing = timing or {}
