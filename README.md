@@ -12,6 +12,7 @@ The goal is to turn a photograph of handwritten text into editable digital text.
 |---|---|---|
 | I | Data collection, cleaning, preprocessing, EDA | Done for IAM-line (see notebook) |
 | I | Library of Congress scraping | Attempted, blocked by the site (HTTP 403 / bot check); no data collected |
+| I | Wikisource scraping (test-only, page-level labels) | Script written (`src/scrape_wikisource.py`, MediaWiki API); tested with mocked responses only; no data collected yet |
 | I | Smartphone test set | Not made yet |
 | II | Tesseract, CRNN + BiLSTM + CTC, TrOCR, fine-tuned TrOCR, evaluation | Not started |
 | II | Streamlit app | Not started |
@@ -34,6 +35,8 @@ HandWriteAI/
     eda.py             exploratory data analysis charts
     view_samples.py    figure of flagged / widest / typical lines
     scrape_loc.py      Library of Congress scraper (blocked by the site so far)
+    scrape_wikisource.py  Wikisource scans + transcriptions via the MediaWiki API (test-only, page-level);
+                          one folder per work in dataset/wikisource/<work>/, combined labels_clean.csv
   requirements.txt
 ```
 
@@ -49,6 +52,12 @@ python src/scraping.py --collect
 python src/data_cleaning.py --clean
 python src/preprocessing.py --run --no-denoise
 python src/eda.py
+
+# Wikisource test set (test-only, page-level labels)
+python src/scrape_wikisource.py --check --contact <contact>
+python src/scrape_wikisource.py --find "handwritten" --contact <contact>
+python src/scrape_wikisource.py --collect "Index:<title>" --max-pages 40 --contact <contact>
+python src/scrape_wikisource.py --clean
 ```
 
 ## Run in Google Colab

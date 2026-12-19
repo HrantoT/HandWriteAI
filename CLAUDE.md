@@ -1,0 +1,124 @@
+# HandWrite AI — context for Claude sessions
+
+University ML project: English handwriting image -> editable text.
+Compare four systems on CER, WER and processing time, and ship a Streamlit app:
+
+| System | Kind (always label it this way) |
+|---|---|
+| Tesseract | pretrained, off-the-shelf OCR engine (not trained by us) |
+| CRNN + BiLSTM + CTC | **trained from scratch by us** on IAM-line |
+| TrOCR (e.g. `microsoft/trocr-*-handwritten`) | **pretrained**, used as-is |
+| TrOCR fine-tuned | pretrained checkpoint **fine-tuned by us** on IAM-line |
+
+## Course rules (non-negotiable)
+
+- No fabricated results, numbers or citations. Every number in the report must come from a script run that is saved in the repo outputs. If something was not run, say so.
+- Always label each model as pretrained / trained from scratch / fine-tuned.
+- Writer-independent splits. NOTE: IAM-line has no writer IDs (`writer_id` is NA), so writer independence of its source splits is **unverified** (see README). Do not claim it is verified without evidence.
+
+## Fixed Part I facts — do not change without asking the user
+
+- Data: `Teklia/IAM-line` from Hugging Face (MIT licence on the dataset card). 10,373 lines -> cleaned to 10,371: train 6,480 / validation 976 / test 2,915.
+- Removed 2 lines (`ILLEGIBLE` in `src/data_cleaning.py`): `train_03822.png` (scribble labelled `#`) and `train_01594.png` (widest line, 5,027 px, writing clipped).
+- Vocabulary: 79 characters, built from **train only**, case preserved, stored in `dataset/processed/vocab.json`. CTC blank = index 0, characters start at 1 (`build_charmap` in `src/preprocessing.py`).
+- Preprocessing (CRNN input): grayscale -> horizontal margin crop -> resize to height 64, width cap 1,600 px (pad top/bottom white) -> scale to [-1, 1]. CLAHE, denoising and deskew are OFF (measured, did not help).
+  - Careful: `preprocess_line()` defaults to `denoise_strength=5.0`. Always pass `denoise_strength=None` (or `--no-denoise` on the CLI) to match the agreed pipeline.
+  - TrOCR uses its own processor, not this pipeline.
+- IAM labels put a space before punctuation in 64.8% of lines (`word .`). This changes WER. A normalisation rule must be decided (with the user) **before** any evaluation and applied identically to all four systems; report raw and normalised scores if both are useful.
+- Training / fine-tuning uses **IAM-line only**. Bentham, Wikisource pages and the user's own smartphone photos are **TEST-ONLY** (out-of-domain evaluation). Never train, tune hyperparameters or pick checkpoints on them.
+- Model selection / early stopping uses IAM validation only; IAM test is touched only for final numbers.
+
+## Environment
+
+- Windows, PowerShell, virtualenv at `.venv` in this folder (`.venv\Scripts\Activate.ps1`). Python 3.11.
+- GPU training (CRNN, TrOCR fine-tuning) runs on **Google Colab**; local machine is for data prep, evaluation of small runs and the app.
+- GitHub remote: `origin` -> `HrantoT/HandWriteAI`, branch `main`.
+- `.gitignore` excludes `.venv/`, `dataset/`, `models/`, `*.pt`, `*.pth`, `*.ckpt`. Never commit data or weights.
+
+## Folder layout
+
+```
+HandWriteAI/                      <- repo root (the parent folder only holds setup_project.py)
+  CLAUDE.md
+  README.md
+  requirements.txt                Part I deps only (no torch/transformers/streamlit yet; tqdm is used but missing)
+  app.py                          Streamlit app (empty, Part II)
+  notebooks/
+    HandWriteAI_Part1_Colab.ipynb Self-contained Part I notebook for Colab
+  src/
+    scraping.py                   --check (source/licence checks), --collect (download IAM-line)
+    data_cleaning.py              --inspect, --clean (writes labels_clean.csv, vocab.json, cleaning_report.json)
+    preprocessing.py              line preprocessing, page line segmentation, charmap + CTC greedy decode
+    eda.py                        charts + eda_summary.txt
+    view_samples.py               figure of flagged / widest / typical lines
+    scrape_loc.py                 Library of Congress scraper (blocked by site, HTTP 403; no data)
+    scrape_wikisource.py          Wikisource scans + volunteer transcriptions via MediaWiki API (TEST-ONLY, page-level labels)
+    training.py                   empty (Part II)
+    evaluation.py                 empty (Part II)
+    prediction.py                 empty (Part II)
+  dataset/                        (git-ignored)
+    iam/images/*.png              raw lines, named <split>_<index>.png
+    iam/labels.csv                raw labels (image_path, transcription, writer_id=NA, split)
+    iam/labels_inspected.csv
+    iam/labels_clean.csv          cleaned labels + flags (is_short, is_wide_outlier, ...)
+    custom/images/                smartphone test photos (empty so far)
+    wikisource/                   TEST-ONLY, written by scrape_wikisource.py (nothing collected yet)
+      <safe_work_name>/           one folder per Wikisource work (Index:), e.g. Sims_Correspondence_1848.djvu/
+        labels_raw.csv            index_title, title, page_no, revid, quality, image_file, image_url, raw_wikitext
+        images/p0001.png|.jpg     page scans (1,600 px thumbnails)
+      labels_clean.csv            combined over all works: work, index_title, title, page_no, revid,
+                                  quality, image_file (<work>/images/...), text, text_oneline, flags
+      labels_removed.csv          empty / too short / no image / quality below --min-quality
+      clean_report.json           totals, flag counts, per_work counts
+    processed/
+      iam/<split>/*.png           preprocessed lines (height 64)
+      labels_processed.csv
+      vocab.json, cleaning_report.json
+      eda/                        EDA charts + eda_summary.txt
+  models/                         (git-ignored) trained weights go here
+```
+
+## Commands (PowerShell, from the repo root, venv active)
+
+```powershell
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+
+python src/scraping.py --check              # robots/licence checks only
+python src/scraping.py --collect            # download IAM-line -> dataset/iam
+python src/data_cleaning.py --inspect       # metadata/image inspection
+python src/data_cleaning.py --clean         # cleaning + vocab + report
+python src/preprocessing.py --run --no-denoise   # agreed pipeline -> dataset/processed/iam
+python src/preprocessing.py --demo          # before/after figure
+python src/preprocessing.py --skew-stats    # skew measurement (300 lines)
+python src/preprocessing.py --contrast-stats    # CLAHE / denoise comparison
+python src/preprocessing.py --demo-page     # synthetic page segmentation test
+python src/eda.py                           # EDA charts + summary
+python src/view_samples.py                  # sample figure
+python src/scrape_loc.py --list | --item <id> [--n 10] [--zip <file>]
+
+# Wikisource (TEST-ONLY). Works from any folder (paths built from repo root).
+# --contact goes into the User-Agent: use the address the user chooses (or the GitHub repo URL);
+# never put the user's email in without their OK.
+python src/scrape_wikisource.py --check --contact <contact>
+python src/scrape_wikisource.py --find "handwritten" --contact <contact>        # lists Index: works
+python src/scrape_wikisource.py --collect "Index:<title>" --max-pages 40 --contact <contact>
+python src/scrape_wikisource.py --clean [--min-quality 3]                       # 3 = proofread, 4 = validated
+streamlit run app.py                        # once app.py exists (Part II)
+```
+
+Part II scripts (`training.py`, `evaluation.py`, `prediction.py`) have no CLI yet; add their commands here when they are written.
+
+## Wikisource notes
+
+- The user picks which works to collect after looking at the scans; much of Wikisource is printed. Do not choose works for them.
+- Single-image works (no `Page:<name>/<n>` pages) are skipped by `--collect` with a "SKIPPED" message.
+- Licence: Wikisource text is CC BY-SA; keep title + revid (saved in the CSVs) for attribution in the report.
+- Labels are page-level (whole page text), so evaluation needs line segmentation (`segment_lines`) or page-level CER/WER; decide which before evaluating.
+
+## Working conventions
+
+- Do not modify Part I code without asking. Do not change the facts above without asking.
+- Keep scripts runnable both locally and on Colab (paths via `ROOT = Path(__file__).resolve().parents[1]`).
+- Save every metric run (per-model CER, WER, seconds per line, hardware used) to a file under `results/` or similar, so report numbers are traceable.
+- Measure processing time on stated hardware (CPU vs Colab GPU) and never compare times across different hardware without saying so.
