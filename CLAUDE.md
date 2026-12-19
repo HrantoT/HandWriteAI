@@ -62,14 +62,14 @@ HandWriteAI/                      <- repo root (the parent folder only holds set
     iam/labels_inspected.csv
     iam/labels_clean.csv          cleaned labels + flags (is_short, is_wide_outlier, ...)
     custom/images/                smartphone test photos (empty so far)
-    wikisource/                   TEST-ONLY, written by scrape_wikisource.py (nothing collected yet)
+    wikisource/                   TEST-ONLY, written by scrape_wikisource.py (so far: Sims_Correspondence_1848.djvu, 10 pages)
       <safe_work_name>/           one folder per Wikisource work (Index:), e.g. Sims_Correspondence_1848.djvu/
         labels_raw.csv            index_title, title, page_no, revid, quality, image_file, image_url, raw_wikitext
         images/p0001.png|.jpg     page scans (1,600 px thumbnails)
       labels_clean.csv            combined over all works: work, index_title, title, page_no, revid,
                                   quality, image_file (<work>/images/...), text, text_oneline, flags
       labels_removed.csv          empty / too short / no image / quality below --min-quality
-      clean_report.json           totals, flag counts, per_work counts
+      clean_report.json           totals, flag counts, per_work counts, out_of_vocab_chars, examples
     processed/
       iam/<split>/*.png           preprocessed lines (height 64)
       labels_processed.csv
@@ -113,6 +113,9 @@ Part II scripts (`training.py`, `evaluation.py`, `prediction.py`) have no CLI ye
 
 - The user picks which works to collect after looking at the scans; much of Wikisource is printed. Do not choose works for them.
 - Single-image works (no `Page:<name>/<n>` pages) are skipped by `--collect` with a "SKIPPED" message.
+- Cleaning rules: `[?]`, `[sic]`, `[illegible]`, `[...]`, `[…]`, `[blank]` are removed from the text (the word before `[?]`/`[sic]` is kept). `{{gap}}` becomes a space; block templates (`c`, `center`, `right`, `r`, `left`) and block tags (`div`, `p`, ...) become line breaks; inline tags are removed without a separator.
+- Flags (kept pages, not removed): `uncertain_reading` (had `[?]`), `contains_illegible` (had `[illegible]`/`[...]`/`[blank]`), `glued_words` (regex `[a-z][.,;:][A-Z]`, i.e. words joined by lost markup), `leftover_markup` (real wiki/HTML symbols only), `many_non_ascii`, `many_templates_dropped`, `no_quality_tag`.
+- `clean_report.json` also holds `out_of_vocab_chars` (characters of kept pages not in the 79-char IAM train vocabulary, with counts and pages; labels are not edited) and `examples` (raw snippet vs cleaned text for up to 3 pages changed by the marker / glue rules). Current run (Sims Correspondence 1848, 10 pages): one OOV character, U+2013 EN DASH on page 5. How to treat OOV characters at evaluation time is not decided yet.
 - Licence: Wikisource text is CC BY-SA; keep title + revid (saved in the CSVs) for attribution in the report.
 - Labels are page-level (whole page text), so evaluation needs line segmentation (`segment_lines`) or page-level CER/WER; decide which before evaluating.
 

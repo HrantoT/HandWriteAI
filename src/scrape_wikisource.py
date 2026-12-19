@@ -30,6 +30,8 @@ import json
 import re
 import sys
 import time
+import unicodedata
+from collections import Counter
 from pathlib import Path
 
 import requests
@@ -43,6 +45,22 @@ QUALITY_NAMES = {0: "without text", 1: "not proofread", 2: "problematic", 3: "pr
 # Templates that only wrap text: keep their last argument. Every other template is dropped (and counted).
 KEEP_TEMPLATES = {"c", "center", "sc", "smaller", "larger", "x-larger", "xx-larger", "uc", "lc",
                   "nowrap", "right", "r", "left", "u", "bold", "em", "italic", "asc", "dropinitial"}
+
+# Kept templates that are blocks on the page: their text goes on its own line.
+BLOCK_TEMPLATES = {"c", "center", "right", "r", "left"}
+# Dropped templates that stand for horizontal space: replaced by one space, not nothing.
+SPACE_TEMPLATES = {"gap"}
+# Block-level HTML tags: replaced by a newline. Inline tags (span, sup, small, ...) still become "".
+BLOCK_TAG_RE = re.compile(r"</?(?:div|p|center|poem|blockquote|table|tr|td|th|li|ul|ol|h[1-6]|hr)\b[^>]*>", re.I)
+
+# Transcriber / editorial notation (case-insensitive). All markers are removed from the text;
+# [ \t]* (not \s*) so a marker at the start of a line never joins it to the line above.
+UNCERTAIN_RE = re.compile(r"[ \t]*\[\?\]")                       # "word [?]" -> "word"; flag uncertain_reading
+SIC_RE = re.compile(r"[ \t]*\[sic[.!]?\]", re.I)                 # "[sic]", "[sic.]", "[sic!]" -> removed
+ILLEGIBLE_RE = re.compile(r"[ \t]*\[(?:illegible|\.\.\.|…|blank)\]", re.I)  # removed; flag contains_illegible
+LEFTOVER_RE = re.compile(r"[{}\[\]|]|&\w+;")                     # real wiki / HTML leftovers
+GLUED_RE = re.compile(r"[a-z][.,;:][A-Z]")                       # "hours.Yrs": words glued by lost markup
+VOCAB_PATH = ROOT / "dataset" / "processed" / "vocab.json"      # 79-char IAM train vocabulary (data_cleaning.py)
 
 
 # ------------------------------------------------------------------ API helper
@@ -99,8 +117,10 @@ def parse_quality(raw):
     return int(m.group(1)) if m else None
 
 
-def strip_templates(text):
-    """Remove {{...}} from the innermost level out. Returns (text, number_of_dropped_templates)."""
+def strip_templates(text, separators=True):
+    """Remove {{...}} from the innermost level out. Returns (text, number_of_dropped_templates).
+    With separators=True, block templates go on their own line and space templates become a
+    space, so words on either side are not glued together (separators=False: old behaviour)."""
     dropped = 0
     pat = re.compile(r"\{\{([^{}]*)\}\}")
     for _ in range(12):
@@ -109,7 +129,10 @@ def strip_templates(text):
             parts = m.group(1).split("|")
             name = parts[0].strip().lower()
             if name in KEEP_TEMPLATES and len(parts) > 1:
-                return parts[-1]
+                block = separators and name in BLOCK_TEMPLATES
+                return f"\n{parts[-1]}\n" if block else parts[-1]
+            if name in SPACE_TEMPLATES:
+                return " " if separators else ""
             dropped += 1
             return ""
         new = pat.sub(repl, text)
@@ -119,26 +142,53 @@ def strip_templates(text):
     return text, dropped
 
 
-def clean_wikitext(raw):
-    """Wikitext of a Page: page -> (clean_text_with_newlines, info_dict)."""
-    info = {"dropped_templates": 0}
+def glue_key(raw, words_new, words_old):
+    """Where the separators changed the words: the raw wikitext from the first word that differs
+    to the next word, with the markup in between (for the report snippet)."""
+    i = next((k for k, (a, b) in enumerate(zip(words_new, words_old)) if a != b), None)
+    if i is None or i + 1 >= len(words_new):
+        return ""
+    gap = r"(?:\{\{[^{}]*\}\}|<[^>]+>|\s)*"
+    m = re.search(re.escape(words_new[i]) + gap + re.escape(words_new[i + 1]), raw or "")
+    return m.group(0) if m else ""
+
+
+def clean_wikitext(raw, separators=True):
+    """Wikitext of a Page: page -> (clean_text_with_newlines, info_dict).
+    info["glue_fixed"] is True when the separators (block template / space template / block tag)
+    changed the words of the page compared with removing that markup with nothing in its place."""
+    info = {"dropped_templates": 0, "uncertain_reading": False, "contains_illegible": False,
+            "sic_removed": 0, "glue_fixed": False, "glue_key": "", "marker_spots": []}
     t = raw or ""
     t = re.sub(r"<noinclude>.*?</noinclude>", "", t, flags=re.S)         # page header/footer
     t = re.sub(r"<pagequality[^>]*/>", "", t)
     t = re.sub(r"<!--.*?-->", "", t, flags=re.S)
     t = re.sub(r"<ref[^>]*>.*?</ref>", "", t, flags=re.S)                 # footnotes
     t = re.sub(r"<ref[^>]*/>", "", t)
-    t, info["dropped_templates"] = strip_templates(t)
+    t, info["dropped_templates"] = strip_templates(t, separators)
     t = re.sub(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]", r"\1", t)              # [[a|b]] -> b
     t = re.sub(r"\[https?://\S+\s+([^\]]*)\]", r"\1", t)                  # [url label] -> label
     t = re.sub(r"<br\s*/?>", "\n", t, flags=re.I)
-    t = re.sub(r"<[^>]+>", "", t)                                         # any other tag
+    t = BLOCK_TAG_RE.sub("\n" if separators else "", t)                   # block tags -> newline
+    t = re.sub(r"<[^>]+>", "", t)                                         # inline tags -> nothing
     t = re.sub(r"'{2,}", "", t)                                           # bold / italic
-    t = html.unescape(t).replace("\u00a0", " ")
+    t = html.unescape(t).replace("\u00a0", " ")                           # also turns &#91; &#93; into [ ]
+    for rx in (UNCERTAIN_RE, SIC_RE, ILLEGIBLE_RE):                       # remember where markers were
+        info["marker_spots"] += [m.group(0).strip() for m in rx.finditer(t)]
+    t, n_uncertain = UNCERTAIN_RE.subn("", t)                             # drop "[?]", keep the word
+    info["uncertain_reading"] = n_uncertain > 0
+    t, info["sic_removed"] = SIC_RE.subn("", t)                           # drop "[sic]", keep the word
+    t, n_illegible = ILLEGIBLE_RE.subn("", t)                             # drop "[illegible]" etc.
+    info["contains_illegible"] = n_illegible > 0
     t = re.sub(r"-\n(?=[a-z])", "", t)                                    # end-of-line hyphenation
     t = re.sub(r"[ \t]+", " ", t)
     t = re.sub(r"\n\s*\n+", "\n", t)                                      # blank lines
     t = "\n".join(line.strip() for line in t.split("\n")).strip()
+    if separators:                                                        # compare with the old way
+        old, _ = clean_wikitext(raw, separators=False)
+        if old.split() != t.split():
+            info["glue_fixed"] = True
+            info["glue_key"] = glue_key(raw, t.split(), old.split())
     return t, info
 
 
@@ -152,8 +202,16 @@ def quality_flags(clean, info, level, min_level):
         flags.append("no_quality_tag")
     elif level < min_level:
         flags.append(f"quality_{level}_below_{min_level}")
-    if re.search(r"[{}\[\]|]|&\w+;", clean):
+    # The editorial markers ([?], [sic], [illegible], [...], [blank]) are already removed from
+    # `clean`, so this only fires on real wiki / HTML leftovers.
+    if LEFTOVER_RE.search(clean):
         flags.append("leftover_markup")
+    if info.get("uncertain_reading"):
+        flags.append("uncertain_reading")
+    if info.get("contains_illegible"):
+        flags.append("contains_illegible")
+    if GLUED_RE.search(clean):
+        flags.append("glued_words")
     if clean and sum(ord(c) > 127 for c in clean) / len(clean) > 0.05:
         flags.append("many_non_ascii")
     if info["dropped_templates"] >= 5:
@@ -260,12 +318,76 @@ def fetch_image(session, page_title, number, work_dir):
     return f"images/{fname}", url
 
 
+def rules_applied(info):
+    """Which marker / glue rules changed this page (used to pick report examples)."""
+    rules = []
+    if info["glue_fixed"]:
+        rules.append("glue_fixed")
+    if info["uncertain_reading"]:
+        rules.append("uncertain_reading")
+    if info["sic_removed"]:
+        rules.append("sic_removed")
+    if info["contains_illegible"]:
+        rules.append("contains_illegible")
+    return rules
+
+
+def raw_snippet(raw, key, pad=60):
+    """Part of the raw wikitext around `key` (the first place a rule changed the page)."""
+    i = raw.find(key) if key else -1
+    if i < 0:
+        return raw[:300]
+    return raw[max(0, i - pad):i + len(key) + pad]
+
+
+def pick_examples(candidates, n=3):
+    """Before/after examples for the report: only pages changed by the marker or glued-words
+    rules, one example per page, in collection order, at most n."""
+    out = []
+    for c in candidates:
+        if not c["rules"]:
+            continue
+        key = c["glue_key"] or (c["marker_spots"] or [""])[0]
+        out.append({"work": c["work"], "title": c["title"], "revid": c["revid"], "flags": c["flags"],
+                    "rules": c["rules"], "raw_snippet": raw_snippet(c["raw_wikitext"], key),
+                    "clean_text": c["clean_text"]})
+        if len(out) == n:
+            break
+    return out
+
+
+def out_of_vocab_chars(rows, vocab_path=None):
+    """Characters of the kept Wikisource labels (text_oneline) that are not in the IAM-line train
+    vocabulary, with counts and pages. Labels are not changed."""
+    vocab_path = Path(vocab_path or VOCAB_PATH)
+    if not vocab_path.exists():
+        return {"error": f"vocabulary not found: {vocab_path} (run src/data_cleaning.py --clean)"}
+    vocab = set(json.loads(vocab_path.read_text(encoding="utf-8")))
+    counts, pages, total = Counter(), {}, 0
+    for r in rows:
+        total += len(r["text_oneline"])
+        for ch in r["text_oneline"]:
+            if ch not in vocab:
+                counts[ch] += 1
+                if r["title"] not in pages.setdefault(ch, []):
+                    pages[ch].append(r["title"])
+    try:
+        shown = vocab_path.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        shown = str(vocab_path)
+    return {"vocab_file": shown, "vocab_size": len(vocab),
+            "scope": "text_oneline of the kept pages (labels_clean.csv)", "chars_checked": total,
+            "chars": [{"char": ch, "codepoint": f"U+{ord(ch):04X}",
+                       "name": unicodedata.name(ch, "UNKNOWN"), "count": n, "pages": pages[ch]}
+                      for ch, n in counts.most_common()]}
+
+
 def cmd_clean(min_level):
     csv.field_size_limit(10**8)                     # long wikitext pages
     work_dirs = sorted(p.parent for p in OUT.glob("*/labels_raw.csv"))
     if not work_dirs:
         sys.exit(f"No <work>/labels_raw.csv under {OUT}: run --collect first.")
-    rows_in, kept, removed, flag_counts, per_work = 0, [], [], {}, {}
+    rows_in, kept, removed, flag_counts, per_work, candidates = 0, [], [], {}, {}, []
     hard = {"empty", "too_short", "no_image"}
     for wd in work_dirs:
         with open(wd / "labels_raw.csv", encoding="utf-8", newline="") as f:
@@ -288,6 +410,10 @@ def cmd_clean(min_level):
             bad = hard & set(flags) or any(f.startswith("quality_") for f in flags)
             (removed if bad else kept).append(out)
             stats["removed" if bad else "kept"] += 1
+            candidates.append({"work": wd.name, "title": r["title"], "revid": r["revid"],
+                               "flags": out["flags"], "raw_wikitext": r["raw_wikitext"],
+                               "clean_text": clean, "rules": rules_applied(info),
+                               "glue_key": info["glue_key"], "marker_spots": info["marker_spots"]})
     fields = ["work", "index_title", "title", "page_no", "revid", "quality", "image_file",
               "text", "text_oneline", "flags"]
     for name, data in (("labels_clean.csv", kept), ("labels_removed.csv", removed)):
@@ -297,7 +423,9 @@ def cmd_clean(min_level):
             w.writerows(data)
     report = {"works": len(work_dirs), "rows_in": rows_in, "rows_kept": len(kept),
               "rows_removed": len(removed), "min_quality_level": min_level,
-              "quality_names": QUALITY_NAMES, "flag_counts": flag_counts, "per_work": per_work}
+              "quality_names": QUALITY_NAMES, "flag_counts": flag_counts, "per_work": per_work,
+              "out_of_vocab_chars": out_of_vocab_chars(kept),
+              "examples": pick_examples(candidates, 3)}
     (OUT / "clean_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
 
