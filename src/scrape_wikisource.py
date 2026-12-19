@@ -42,25 +42,43 @@ OUT = ROOT / "dataset" / "wikisource"
 DELAY = 1.5
 QUALITY_NAMES = {0: "without text", 1: "not proofread", 2: "problematic", 3: "proofread", 4: "validated"}
 
-# Templates that only wrap text: keep their last argument. Every other template is dropped (and counted).
+# Template policy (names compared in lower case). Templates are resolved innermost first, so
+# nested ones like {{h|{{uc|March}} 20th.}} become "March 20th.".
+# 1. Wrappers: keep their content (last argument).
 KEEP_TEMPLATES = {"c", "center", "sc", "smaller", "larger", "x-larger", "xx-larger", "uc", "lc",
-                  "nowrap", "right", "r", "left", "u", "bold", "em", "italic", "asc", "dropinitial"}
-
-# Kept templates that are blocks on the page: their text goes on its own line.
-BLOCK_TEMPLATES = {"c", "center", "right", "r", "left"}
-# Dropped templates that stand for horizontal space: replaced by one space, not nothing.
+                  "nowrap", "right", "r", "left", "u", "bold", "em", "italic", "asc", "dropinitial",
+                  "h", "double underline", "uc block", "strike"}
+# 2. Semantic templates whose LAST argument is the written text ({{taxon|Latin|written}},
+#    {{place|link|written}}, {{dated|ISO|written}}); with one argument, that argument.
+TEXT_LAST_TEMPLATES = {"taxon", "place", "dated"}
+# 3. {{SIC|as written|correction}}: keep the FIRST argument (what is on the page).
+TEXT_FIRST_TEMPLATES = {"sic"}
+# 4. Templates that stand for a character on the page.
+CHAR_TEMPLATES = {"longdash": "—"}                          # long dash -> EM DASH
+# 5. Kept templates that are blocks on the page: their text goes on its own line.
+BLOCK_TEMPLATES = {"c", "center", "right", "r", "left", "h", "uc block"}
+# 6. Templates that stand for horizontal space: one space.
 SPACE_TEMPLATES = {"gap"}
+# 7. The ONLY templates that may be dropped (layout, no text); replaced by a line break.
+DROP_TEMPLATES = {"nop", "nopt", "c/s", "c/e", "rule"}
+# 8. Editorial markers without text: removed, page flagged.
+MARKER_TEMPLATES = {"illegible": "contains_illegible"}
+STRIKE_TEMPLATES = {"strike"}                                    # text kept, flag has_strikethrough
+# Any other template: dropped, but the page gets the flag "unknown_template:<name>".
+
 # Block-level HTML tags: replaced by a newline. Inline tags (span, sup, small, ...) still become "".
 BLOCK_TAG_RE = re.compile(r"</?(?:div|p|center|poem|blockquote|table|tr|td|th|li|ul|ol|h[1-6]|hr)\b[^>]*>", re.I)
+STRIKE_TAG_RE = re.compile(r"<(?:s|del|strike)\b[^>]*>", re.I)   # HTML strikethrough: text kept, flagged
 
 # Transcriber / editorial notation (case-insensitive). All markers are removed from the text;
 # [ \t]* (not \s*) so a marker at the start of a line never joins it to the line above.
-UNCERTAIN_RE = re.compile(r"[ \t]*\[\?\]")                       # "word [?]" -> "word"; flag uncertain_reading
+UNCERTAIN_RE = re.compile(r"[ \t]*(?:\[\?\]|\(\?\))")            # "word [?]" / "word (?)" -> "word"
 SIC_RE = re.compile(r"[ \t]*\[sic[.!]?\]", re.I)                 # "[sic]", "[sic.]", "[sic!]" -> removed
-ILLEGIBLE_RE = re.compile(r"[ \t]*\[(?:illegible|\.\.\.|…|blank)\]", re.I)  # removed; flag contains_illegible
+ILLEGIBLE_RE = re.compile(r"[ \t]*(?:\[(?:illegible|\.\.\.|…|blank)\]|\{illegible(?: text)?\})", re.I)
 LEFTOVER_RE = re.compile(r"[{}\[\]|]|&\w+;")                     # real wiki / HTML leftovers
 GLUED_RE = re.compile(r"[a-z][.,;:][A-Z]")                       # "hours.Yrs": words glued by lost markup
 VOCAB_PATH = ROOT / "dataset" / "processed" / "vocab.json"      # 79-char IAM train vocabulary (data_cleaning.py)
+EXCLUDE_PATH = ROOT / "config" / "wikisource_exclude.csv"       # pages excluded by hand: work,page_no,reason
 
 
 # ------------------------------------------------------------------ API helper
@@ -118,28 +136,92 @@ def parse_quality(raw):
 
 
 def strip_templates(text, separators=True):
-    """Remove {{...}} from the innermost level out. Returns (text, number_of_dropped_templates).
-    With separators=True, block templates go on their own line and space templates become a
-    space, so words on either side are not glued together (separators=False: old behaviour)."""
-    dropped = 0
+    """Resolve {{...}} from the innermost level out, following the template policy above.
+    Returns (text, stats): stats["dropped_text"] = dropped templates that carried text,
+    stats["unknown"] = Counter of unknown template names (dropped, flagged), stats["flags"] = set
+    of page flags from marker / strike templates, stats["sic"] = number of {{sic}} markers removed.
+    With separators=False, block / space / drop templates leave nothing behind (used only to
+    measure whether the separators prevented glued words)."""
+    stats = {"dropped_text": 0, "unknown": Counter(), "flags": set(), "sic": 0}
     pat = re.compile(r"\{\{([^{}]*)\}\}")
     for _ in range(12):
         def repl(m):
-            nonlocal dropped
             parts = m.group(1).split("|")
-            name = parts[0].strip().lower()
-            if name in KEEP_TEMPLATES and len(parts) > 1:
+            name, args = parts[0].strip().lower(), parts[1:]
+            if name in TEXT_LAST_TEMPLATES and args:
+                return args[-1]
+            if name in TEXT_FIRST_TEMPLATES:
+                if args:
+                    return args[0]
+                stats["sic"] += 1                                     # bare {{sic}}: like "[sic]"
+                return ""
+            if name in KEEP_TEMPLATES and args:
+                if name in STRIKE_TEMPLATES:
+                    stats["flags"].add("has_strikethrough")
                 block = separators and name in BLOCK_TEMPLATES
-                return f"\n{parts[-1]}\n" if block else parts[-1]
+                return f"\n{args[-1]}\n" if block else args[-1]
+            if name in CHAR_TEMPLATES:
+                return CHAR_TEMPLATES[name]
             if name in SPACE_TEMPLATES:
                 return " " if separators else ""
-            dropped += 1
+            if name in DROP_TEMPLATES:
+                return "\n" if separators else ""
+            if name in MARKER_TEMPLATES:
+                stats["flags"].add(MARKER_TEMPLATES[name])
+                return ""
+            stats["unknown"][name] += 1                                # never dropped silently
+            if args:
+                stats["dropped_text"] += 1
             return ""
         new = pat.sub(repl, text)
         if new == text:
             break
         text = new
-    return text, dropped
+    return text, stats
+
+
+TABLE_LINE_RE = re.compile(r"^\s*(\{\||\|\}|\|-|\|\+|\||!)")
+
+
+def _cell_text(cell):
+    """'style="x" | content' -> 'content'; plain cells unchanged."""
+    if "|" in cell:
+        attrs, content = cell.split("|", 1)
+        if "=" in attrs:
+            return content.strip()
+    return cell.strip()
+
+
+def convert_tables(text):
+    """Wiki tables -> one line per row, cells joined by single spaces. Works even when the
+    table's opening '{|' sits in the (removed) page header, as on Henderson p25."""
+    out, row, in_table = [], [], False
+
+    def flush():
+        if row:
+            out.append(" ".join(c for c in row if c))
+            row.clear()
+    for line in text.split("\n"):
+        m = TABLE_LINE_RE.match(line)
+        if not m:
+            if in_table:
+                flush()
+                in_table = False
+            out.append(line)
+            continue
+        in_table = True
+        tok, rest = m.group(1), line[m.end():]
+        if tok in ("{|", "|}", "|-"):                                 # table start / end / new row
+            flush()
+            continue
+        if tok == "|+":                                               # caption: its own line
+            flush()
+            out.append(rest.strip())
+            continue
+        sep = "!!" if tok == "!" else "||"
+        row.extend(_cell_text(c) for c in rest.split(sep))
+    flush()
+    return "\n".join(out)
 
 
 def glue_key(raw, words_new, words_old):
@@ -157,7 +239,8 @@ def clean_wikitext(raw, separators=True):
     """Wikitext of a Page: page -> (clean_text_with_newlines, info_dict).
     info["glue_fixed"] is True when the separators (block template / space template / block tag)
     changed the words of the page compared with removing that markup with nothing in its place."""
-    info = {"dropped_templates": 0, "uncertain_reading": False, "contains_illegible": False,
+    info = {"dropped_text_templates": 0, "unknown_templates": [], "template_flags": [],
+            "has_strikethrough": False, "uncertain_reading": False, "contains_illegible": False,
             "sic_removed": 0, "glue_fixed": False, "glue_key": "", "marker_spots": []}
     t = raw or ""
     t = re.sub(r"<noinclude>.*?</noinclude>", "", t, flags=re.S)         # page header/footer
@@ -165,10 +248,17 @@ def clean_wikitext(raw, separators=True):
     t = re.sub(r"<!--.*?-->", "", t, flags=re.S)
     t = re.sub(r"<ref[^>]*>.*?</ref>", "", t, flags=re.S)                 # footnotes
     t = re.sub(r"<ref[^>]*/>", "", t)
-    t, info["dropped_templates"] = strip_templates(t, separators)
+    t, st = strip_templates(t, separators)
+    info["dropped_text_templates"] = st["dropped_text"]
+    info["unknown_templates"] = sorted(st["unknown"])
+    info["template_flags"] = sorted(st["flags"])
     t = re.sub(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]", r"\1", t)              # [[a|b]] -> b
     t = re.sub(r"\[https?://\S+\s+([^\]]*)\]", r"\1", t)                  # [url label] -> label
+    t = re.sub(r"<nowiki>(.*?)</nowiki>", r"\1", t, flags=re.S)           # literal text
+    t = convert_tables(t)                                                 # after templates and links
+    t = re.sub(r"(?m)^:+[ \t]*", "", t)                                   # ":" indentation markup
     t = re.sub(r"<br\s*/?>", "\n", t, flags=re.I)
+    info["has_strikethrough"] = "has_strikethrough" in st["flags"] or bool(STRIKE_TAG_RE.search(t))
     t = BLOCK_TAG_RE.sub("\n" if separators else "", t)                   # block tags -> newline
     t = re.sub(r"<[^>]+>", "", t)                                         # inline tags -> nothing
     t = re.sub(r"'{2,}", "", t)                                           # bold / italic
@@ -179,8 +269,9 @@ def clean_wikitext(raw, separators=True):
     info["uncertain_reading"] = n_uncertain > 0
     t, info["sic_removed"] = SIC_RE.subn("", t)                           # drop "[sic]", keep the word
     t, n_illegible = ILLEGIBLE_RE.subn("", t)                             # drop "[illegible]" etc.
-    info["contains_illegible"] = n_illegible > 0
-    t = re.sub(r"-\n(?=[a-z])", "", t)                                    # end-of-line hyphenation
+    info["contains_illegible"] = n_illegible > 0 or "contains_illegible" in st["flags"]
+    info["sic_removed"] += st["sic"]
+    t = re.sub(r"(?<=[A-Za-z])-\n(?=[a-z])", "", t)                       # end-of-line hyphenation (not "---")
     t = re.sub(r"[ \t]+", " ", t)
     t = re.sub(r"\n\s*\n+", "\n", t)                                      # blank lines
     t = "\n".join(line.strip() for line in t.split("\n")).strip()
@@ -210,11 +301,15 @@ def quality_flags(clean, info, level, min_level):
         flags.append("uncertain_reading")
     if info.get("contains_illegible"):
         flags.append("contains_illegible")
+    if info.get("has_strikethrough"):
+        flags.append("has_strikethrough")
     if GLUED_RE.search(clean):
         flags.append("glued_words")
     if clean and sum(ord(c) > 127 for c in clean) / len(clean) > 0.05:
         flags.append("many_non_ascii")
-    if info["dropped_templates"] >= 5:
+    for name in info.get("unknown_templates", []):                      # dropped: never silent
+        flags.append(f"unknown_template:{name}")
+    if info.get("dropped_text_templates", 0) >= 5:                      # only templates that carried text
         flags.append("many_templates_dropped")
     return flags
 
@@ -382,12 +477,24 @@ def out_of_vocab_chars(rows, vocab_path=None):
                       for ch, n in counts.most_common()]}
 
 
+def load_exclusions(path=None):
+    """config/wikisource_exclude.csv -> {(work, page_no): reason}. page_no "*" = every page of
+    that work. Missing file -> no exclusions."""
+    path = Path(path or EXCLUDE_PATH)
+    if not path.exists():
+        return {}
+    with open(path, encoding="utf-8", newline="") as f:
+        return {(r["work"].strip(), str(r["page_no"]).strip()): r["reason"].strip()
+                for r in csv.DictReader(f) if r.get("work")}
+
+
 def cmd_clean(min_level):
     csv.field_size_limit(10**8)                     # long wikitext pages
     work_dirs = sorted(p.parent for p in OUT.glob("*/labels_raw.csv"))
     if not work_dirs:
         sys.exit(f"No <work>/labels_raw.csv under {OUT}: run --collect first.")
     rows_in, kept, removed, flag_counts, per_work, candidates = 0, [], [], {}, {}, []
+    exclusions, excluded_seen, excluded_pages = load_exclusions(), set(), 0
     hard = {"empty", "too_short", "no_image"}
     for wd in work_dirs:
         with open(wd / "labels_raw.csv", encoding="utf-8", newline="") as f:
@@ -400,6 +507,11 @@ def cmd_clean(min_level):
             flags = quality_flags(clean, info, level, min_level)
             if not r["image_file"]:
                 flags.append("no_image")
+            key = next((k for k in ((wd.name, str(r["page_no"])), (wd.name, "*")) if k in exclusions), None)
+            if key:                                                   # excluded by hand (config)
+                flags.insert(0, f"excluded: {exclusions[key]}")
+                excluded_seen.add(key)
+                excluded_pages += 1
             for fl in flags:
                 flag_counts[fl] = flag_counts.get(fl, 0) + 1
             out = {"work": wd.name, "index_title": r.get("index_title", ""), "title": r["title"],
@@ -407,7 +519,7 @@ def cmd_clean(min_level):
                    "image_file": f"{wd.name}/{r['image_file']}" if r["image_file"] else "",
                    "text": clean, "text_oneline": " ".join(clean.split()), "flags": ";".join(flags)}
             # Remove what is clearly unusable or below the quality level; other flags are kept.
-            bad = hard & set(flags) or any(f.startswith("quality_") for f in flags)
+            bad = (hard & set(flags) or any(f.startswith(("quality_", "excluded: ")) for f in flags))
             (removed if bad else kept).append(out)
             stats["removed" if bad else "kept"] += 1
             candidates.append({"work": wd.name, "title": r["title"], "revid": r["revid"],
@@ -421,8 +533,12 @@ def cmd_clean(min_level):
             w = csv.DictWriter(f, fieldnames=fields)
             w.writeheader()
             w.writerows(data)
+    unmatched = sorted(set(exclusions) - excluded_seen)
+    if unmatched:
+        print(f"WARNING: exclusions not found in labels_raw.csv: {unmatched}")
     report = {"works": len(work_dirs), "rows_in": rows_in, "rows_kept": len(kept),
               "rows_removed": len(removed), "min_quality_level": min_level,
+              "excluded": excluded_pages, "exclusions_not_found": [list(k) for k in unmatched],
               "quality_names": QUALITY_NAMES, "flag_counts": flag_counts, "per_work": per_work,
               "out_of_vocab_chars": out_of_vocab_chars(kept),
               "examples": pick_examples(candidates, 3)}

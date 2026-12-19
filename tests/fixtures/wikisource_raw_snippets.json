@@ -1,0 +1,137 @@
+[
+ {
+  "name": "henderson_p3_taxon_place_dated",
+  "source": "Page:Field Notes of Junius Henderson, Notebook 1.djvu/3",
+  "revid": "8807790",
+  "raw": "{{place|Boulder, Colorado|Boulder, Colo}}.\n\n{{dated|1905-07-28|July 28, 1905}}. Saw {{taxon|Sayornis saya|Say Phoebe}} and {{taxon|Carduelis pinus|siskins}}, {{taxon|Turdus migratorius|Robins}}, {{taxon|Colaptes auratus|flickers}}.<br/><br/>\n\n{{dated|1905-07-29|July 29}}, Saw {{taxon|Sayornis saya|Say Phoebe}}, Heard a {{taxon|Turdus migratorius|robin}} at 11:30 last night.<br/><br/>\n\n{{dated|1905-07-30|July 30}}, Saw {{taxon|Sayornis saya|Say Phoebe}}<br/><br/>",
+  "expected_text": "Boulder, Colo.\nJuly 28, 1905. Saw Say Phoebe and siskins, Robins, flickers.\nJuly 29, Saw Say Phoebe, Heard a robin at 11:30 last night.\nJuly 30, Saw Say Phoebe",
+  "expected_flags": []
+ },
+ {
+  "name": "henderson_p5_taxon_plural",
+  "source": "Page:Field Notes of Junius Henderson, Notebook 1.djvu/5",
+  "revid": "8807770",
+  "raw": "pushing out from the mountains seek more moist situations, but a little further south the {{taxon|Pinus|pine}}s mingle with the {{taxon|Quercus|oak}}s in dryer situations and also appear on rocky ridges, as at {{place|Boulder, Colorado|Boulder}}.",
+  "expected_text": "pushing out from the mountains seek more moist situations, but a little further south the pines mingle with the oaks in dryer situations and also appear on rocky ridges, as at Boulder.",
+  "expected_flags": []
+ },
+ {
+  "name": "henderson_p2_cover_place_single_arg",
+  "source": "Page:Field Notes of Junius Henderson, Notebook 1.djvu/2",
+  "revid": "13172309",
+  "raw": "{{c/s}}\n[[Author:Junius Henderson|Junius Henderson]]<br>\n{{place|Boulder, Colorado|Boulder}}, {{place|Colorado}}.\n\nField note book<br>\n<nowiki>#</nowiki><br>\n[[wikipedia:Ornithology|Ornithology]], [[wikipedia:Mollusca|Mollusca]]<br>\n[[wikipedia:Fossil|Fossils]] etc<br>\nNo. 1<br>\n\n1905 - {{dated|1907-04-07|Apl. 7, 1907.}}\n{{c/e}}",
+  "expected_text": "Junius Henderson\nBoulder, Colorado.\nField note book\n#\nOrnithology, Mollusca\nFossils etc\nNo. 1\n1905 - Apl. 7, 1907.",
+  "expected_flags": []
+ },
+ {
+  "name": "laugesen_p29_nested_h_uc",
+  "source": "Page:Diary of T. C. E. Laugesen.pdf/29",
+  "revid": "14601758",
+  "raw": "{{h|{{uc|March}} 20th.}}\n\nWas put on fatigue packing leather waistcoats. I do not know when I will be sent to my unit.",
+  "expected_text": "March 20th.\nWas put on fatigue packing leather waistcoats. I do not know when I will be sent to my unit.",
+  "expected_flags": []
+ },
+ {
+  "name": "laugesen_p27_sic_two_args",
+  "source": "Page:Diary of T. C. E. Laugesen.pdf/27",
+  "revid": "14601751",
+  "raw": "they spend all their {{SIC|sapre|spare}} time gambling",
+  "expected_text": "they spend all their sapre time gambling",
+  "expected_flags": []
+ },
+ {
+  "name": "henderson_p13_sic_one_arg",
+  "source": "Page:Field Notes of Junius Henderson, Notebook 1.djvu/13",
+  "revid": "7950182",
+  "raw": "and enter the lake quite {{SIC|roilly}}, and leave the",
+  "expected_text": "and enter the lake quite roilly, and leave the",
+  "expected_flags": []
+ },
+ {
+  "name": "henderson_p26_table_strike",
+  "source": "Page:Field Notes of Junius Henderson, Notebook 1.djvu/26",
+  "revid": "14523674",
+  "raw": "<noinclude><pagequality level=\"1\" user=\"ShakespeareFan00\" />{|</noinclude>{{nopt}}\n|-\n|Prunes||.50\n|-\n|{{strike|bawed (?) beans}}||---\n|-\n|{{strike|?}}||---\n|-\n|condensed cream 2 || .25\n|-\n|Matches || ---\n|-\n|Dissecting outfit || ---\n|-\n|Safety pins || ---\n|-\n|Spectacle case || ---\n|-\n|Toothbrush || ---\n|-\n|Buttons needles & thread || ---\n|-\n|Whetstone || ---\n|-\n|can opener || ---\n|-\n|Letter from Maxwell (?) || ---\n|-\n|Papers\n|-\n|Fishing tackle & bait || ---\n|-\n|Drinking cup for pocket || ---\n|}\n:Omitted: {{strike|?}} Latrap? for cold sweat (?)\n\nShy (?) of sugar, cocoa, cream, bacon\n{{nop}}<noinclude><references/></noinclude>",
+  "expected_text": "Prunes .50\nbawed beans ---\n? ---\ncondensed cream 2 .25\nMatches ---\nDissecting outfit ---\nSafety pins ---\nSpectacle case ---\nToothbrush ---\nButtons needles & thread ---\nWhetstone ---\ncan opener ---\nLetter from Maxwell ---\nPapers\nFishing tackle & bait ---\nDrinking cup for pocket ---\nOmitted: ? Latrap? for cold sweat\nShy of sugar, cocoa, cream, bacon",
+  "expected_flags": [
+   "uncertain_reading",
+   "has_strikethrough"
+  ]
+ },
+ {
+  "name": "henderson_p24_table_illegible_uncertain",
+  "source": "Page:Field Notes of Junius Henderson, Notebook 1.djvu/24",
+  "revid": "14523671",
+  "raw": "|-\n|Hunting & bird licenses || 1.50 (?)\n|-\n|Cork boxes (?) 4 || ---\n|-\n|Cascarets 1 box || ---\n|-\n|Glycothymoline & {illegible text} ||\n|-\n|Coffee 2 lb (?) || .80\n|-\n|Cocoa 1 Can || .35",
+  "expected_text": "Hunting & bird licenses 1.50\nCork boxes 4 ---\nCascarets 1 box ---\nGlycothymoline &\nCoffee 2 lb .80\nCocoa 1 Can .35",
+  "expected_flags": [
+   "uncertain_reading",
+   "contains_illegible"
+  ]
+ },
+ {
+  "name": "henderson_p25_table_opened_in_header",
+  "source": "Page:Field Notes of Junius Henderson, Notebook 1.djvu/25",
+  "revid": "14523672",
+  "raw": "<noinclude><pagequality level=\"1\" user=\"ShakespeareFan00\" />\n{|\n|-</noinclude>{{nopt}}\n|-\n|Jam (?) || .35\n|-\n|Sugar (?) || .25",
+  "expected_text": "Jam .35\nSugar .25",
+  "expected_flags": [
+   "too_short",
+   "uncertain_reading"
+  ]
+ },
+ {
+  "name": "laugesen_p2_del_strikethrough",
+  "source": "Page:Diary of T. C. E. Laugesen.pdf/2",
+  "revid": "14593519",
+  "raw": "died in France on the <del style=\"text-decoration:line-through;text-decoration-thickness:4px;\">1</del>5th September 1916, while fighting",
+  "expected_text": "died in France on the 15th September 1916, while fighting",
+  "expected_flags": [
+   "has_strikethrough"
+  ]
+ },
+ {
+  "name": "laugesen_p1_title_double_underline",
+  "source": "Page:Diary of T. C. E. Laugesen.pdf/1",
+  "revid": "15192894",
+  "raw": "<noinclude><pagequality level=\"4\" user=\"ToxicPea\" /></noinclude>{{c|{{uc block|\n{{x-larger|{{double underline|Diary}}}}<br/>\nof<br/>\n{{x-larger|{{double underline|T. C. E. Laugesen}}}}\n}}}}<noinclude></noinclude>",
+  "expected_text": "Diary\nof\nT. C. E. Laugesen",
+  "expected_flags": []
+ },
+ {
+  "name": "laugesen_p16_longdash",
+  "source": "Page:Diary of T. C. E. Laugesen.pdf/16",
+  "revid": "14596567",
+  "raw": "a new place {{longdash}} Ridges. We had",
+  "expected_text": "a new place — Ridges. We had",
+  "expected_flags": []
+ },
+ {
+  "name": "henderson_p22_illegible_template",
+  "source": "Page:Field Notes of Junius Henderson, Notebook 1.djvu/22",
+  "revid": "8177978",
+  "raw": "Shore bird common here has tip{{illegible}} habit, white belly",
+  "expected_text": "Shore bird common here has tip habit, white belly",
+  "expected_flags": [
+   "contains_illegible"
+  ]
+ },
+ {
+  "name": "henderson_p16_sup_cent",
+  "source": "Page:Field Notes of Junius Henderson, Notebook 1.djvu/16",
+  "revid": "7950185",
+  "raw": "Lunch 10<sup>¢</sup>, cotton 10<sup>¢</sup>, twine 5<sup>¢</sup>.",
+  "expected_text": "Lunch 10¢, cotton 10¢, twine 5¢.",
+  "expected_flags": [
+   "many_non_ascii"
+  ]
+ },
+ {
+  "name": "henderson_p3_time_11_30",
+  "source": "Page:Field Notes of Junius Henderson, Notebook 1.djvu/3",
+  "revid": "8807790",
+  "raw": "Heard a {{taxon|Turdus migratorius|robin}} at 11:30 last night.",
+  "expected_text": "Heard a robin at 11:30 last night.",
+  "expected_flags": []
+ }
+]

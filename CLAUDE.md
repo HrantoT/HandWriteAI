@@ -62,7 +62,7 @@ HandWriteAI/                      <- repo root (the parent folder only holds set
     iam/labels_inspected.csv
     iam/labels_clean.csv          cleaned labels + flags (is_short, is_wide_outlier, ...)
     custom/images/                smartphone test photos (empty so far)
-    wikisource/                   TEST-ONLY, written by scrape_wikisource.py (so far: Sims_Correspondence_1848.djvu, 10 pages)
+    wikisource/                   TEST-ONLY, written by scrape_wikisource.py (collected: Sims 19 p., Henderson NB1 30 p., Laugesen 30 p. - Laugesen excluded)
       <safe_work_name>/           one folder per Wikisource work (Index:), e.g. Sims_Correspondence_1848.djvu/
         labels_raw.csv            index_title, title, page_no, revid, quality, image_file, image_url, raw_wikitext
         images/p0001.png|.jpg     page scans (1,600 px thumbnails)
@@ -118,10 +118,21 @@ Part II scripts (`training.py`, `evaluation.py`, `prediction.py`) have no CLI ye
 - The user picks which works to collect after looking at the scans; much of Wikisource is printed. Do not choose works for them.
 - Single-image works (no `Page:<name>/<n>` pages) are skipped by `--collect` with a "SKIPPED" message.
 - Cleaning rules: `[?]`, `[sic]`, `[illegible]`, `[...]`, `[…]`, `[blank]` are removed from the text (the word before `[?]`/`[sic]` is kept). `{{gap}}` becomes a space; block templates (`c`, `center`, `right`, `r`, `left`) and block tags (`div`, `p`, ...) become line breaks; inline tags are removed without a separator.
-- Flags (kept pages, not removed): `uncertain_reading` (had `[?]`), `contains_illegible` (had `[illegible]`/`[...]`/`[blank]`), `glued_words` (regex `[a-z][.,;:][A-Z]`, i.e. words joined by lost markup), `leftover_markup` (real wiki/HTML symbols only), `many_non_ascii`, `many_templates_dropped`, `no_quality_tag`.
-- `clean_report.json` also holds `out_of_vocab_chars` (characters of kept pages not in the 79-char IAM train vocabulary, with counts and pages; labels are not edited) and `examples` (raw snippet vs cleaned text for up to 3 pages changed by the marker / glue rules). Current run (Sims Correspondence 1848, 10 pages): one OOV character, U+2013 EN DASH on page 5. How to treat OOV characters at evaluation time is not decided yet.
+- Flags (kept pages, not removed): `uncertain_reading` (had `[?]`/`(?)`), `contains_illegible` (had `[illegible]`/`{illegible text}`/`{{illegible}}`/`[...]`/`[blank]`), `has_strikethrough`, `glued_words` (regex `[a-z][.,;:][A-Z]`), `leftover_markup` (real wiki/HTML symbols only), `unknown_template:<name>`, `many_non_ascii`, `many_templates_dropped` (5+ dropped templates that carried text), `no_quality_tag`.
+- `clean_report.json` also holds `out_of_vocab_chars` (characters of kept pages not in the 79-char IAM train vocabulary, with counts and pages; labels are not edited) and `examples` (raw snippet vs cleaned text for up to 3 pages changed by the marker / glue rules). How to treat OOV characters at evaluation time is not decided yet.
 - Licence: Wikisource text is CC BY-SA; keep title + revid (saved in the CSVs) for attribution in the report.
 - Labels are page-level (whole page text), so evaluation needs line segmentation (`segment_lines`) or page-level CER/WER; decide which before evaluating.
+
+### Wikisource test set (current state)
+
+- Kept: Henderson Field Notes NB1 (25 pages, handwritten) and Sims Correspondence 1848 (19 pages); 44 pages in all.
+- Excluded via `config/wikisource_exclude.csv` (`work,page_no,reason`; `page_no` `*` = whole work; rows go to `labels_removed.csv` as `excluded: <reason>`):
+  - Laugesen diary, whole work: a typescript, not handwriting. Raw files kept for an optional typed control.
+  - Henderson NB1 p1: cover with printed enclosure text.
+- Cleaning keeps text-bearing templates (innermost first): `taxon`/`place`/`dated` -> last argument, `sic` -> first argument (as written), `h`/`uc`/`double underline`/`uc block`/`strike` -> content (`strike` also flags `has_strikethrough`), `longdash` -> em dash. Wiki tables -> one line per row, cells joined by spaces.
+- Whitelist rule: only `nop`, `nopt`, `c/s`, `c/e`, `rule` may be dropped. Any other template is flagged `unknown_template:<name>`, never dropped silently. Add a template to a list in `scrape_wikisource.py` only after checking what it renders.
+- Known label noise in Henderson (transcription differs from the handwriting; counts against any model in CER/WER, mention in the report): colon added in times (`11:30` for "11" with a raised "30"); "1905" written above the line is moved into it (`July 28, 1905.`); "+" written as `and`; inserted words (written above with a caret) are moved into the line.
+- `uc` keeps the original spelling (e.g. `March`), while the page shows capitals; irrelevant while Laugesen is excluded.
 
 ## Working conventions
 

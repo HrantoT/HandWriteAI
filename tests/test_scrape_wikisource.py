@@ -4,6 +4,7 @@ import csv
 import importlib.util
 import io
 import json
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -76,7 +77,8 @@ class T(unittest.TestCase):
         fake_get.calls = []
         self.patches = [mock.patch.object(sw, "OUT", self.out),
                         mock.patch("requests.Session.get", fake_get),
-                        mock.patch.object(sw.time, "sleep")]
+                        mock.patch.object(sw.time, "sleep"),
+                        mock.patch.object(sw, "EXCLUDE_PATH", self.out / "no_exclusions.csv")]
         self.sleep = [p.start() for p in self.patches][2]
 
     def tearDown(self):
@@ -289,6 +291,160 @@ class ReportExamples(unittest.TestCase):
         kept = read_csv(self.out / "labels_clean.csv")
         self.assertIn("–", kept[0]["text"])                          # labels not edited
         self.assertNotIn("text_norm_chars", kept[0])
+
+
+# ---------------------------------------------------------------- real Wikisource snippets
+# Raw wikitext copied from the collected pages (title + revid kept for attribution, CC BY-SA).
+# Expected text was checked by hand against the raw wikitext.
+FIXTURES = json.loads((REPO / "tests" / "fixtures" / "wikisource_raw_snippets.json")
+                      .read_text(encoding="utf-8"))
+LEFTOVER_TABLE = re.compile(r"\{\||\|\}|\|-|\|\|")
+
+
+class RealSnippets(unittest.TestCase):
+    def test_every_fixture(self):
+        self.assertGreaterEqual(len(FIXTURES), 15)
+        for fx in FIXTURES:
+            with self.subTest(fx["name"]):
+                clean, info = sw.clean_wikitext(fx["raw"])
+                self.assertEqual(clean, fx["expected_text"])
+                self.assertEqual(sw.quality_flags(clean, info, 3, 3), fx["expected_flags"])
+                self.assertNotIn("{{", clean)
+                self.assertIsNone(LEFTOVER_TABLE.search(clean))
+                self.assertFalse(any(f.startswith("unknown_template") for f in fx["expected_flags"]))
+
+    def fx(self, name):
+        return next(f for f in FIXTURES if f["name"] == name)
+
+    def test_henderson_p3_words_kept(self):
+        clean, _ = sw.clean_wikitext(self.fx("henderson_p3_taxon_place_dated")["raw"])
+        self.assertIn("July 28, 1905. Saw Say Phoebe and siskins, Robins, flickers.", clean)
+        self.assertIn("Boulder, Colo.", clean)
+
+    def test_henderson_p5_plural_suffix(self):
+        clean, _ = sw.clean_wikitext(self.fx("henderson_p5_taxon_plural")["raw"])
+        self.assertIn("the pines mingle with the oaks", clean)
+
+    def test_henderson_p2_single_arg_place(self):
+        clean, _ = sw.clean_wikitext(self.fx("henderson_p2_cover_place_single_arg")["raw"])
+        self.assertIn("Boulder, Colorado.", clean)
+        self.assertIn("1905 - Apl. 7, 1907.", clean)
+
+    def test_laugesen_nested_h(self):
+        clean, _ = sw.clean_wikitext(self.fx("laugesen_p29_nested_h_uc")["raw"])
+        self.assertEqual(clean.split("\n")[0], "March 20th.")
+
+    def test_sic_keeps_first_argument(self):
+        self.assertIn("all their sapre time", sw.clean_wikitext(self.fx("laugesen_p27_sic_two_args")["raw"])[0])
+        self.assertIn("quite roilly,", sw.clean_wikitext(self.fx("henderson_p13_sic_one_arg")["raw"])[0])
+
+    def test_strike_kept_and_flagged(self):
+        clean, info = sw.clean_wikitext(self.fx("henderson_p26_table_strike")["raw"])
+        self.assertIn("bawed beans ---", clean)
+        self.assertIn("has_strikethrough", sw.quality_flags(clean, info, 3, 3))
+        clean, info = sw.clean_wikitext(self.fx("laugesen_p2_del_strikethrough")["raw"])
+        self.assertIn("on the 15th September", clean)
+        self.assertTrue(info["has_strikethrough"])
+
+    def test_tables_one_line_per_row(self):
+        clean, _ = sw.clean_wikitext(self.fx("henderson_p26_table_strike")["raw"])
+        lines = clean.split("\n")
+        self.assertEqual(lines[:4], ["Prunes .50", "bawed beans ---", "? ---", "condensed cream 2 .25"])
+        self.assertIn("Whetstone ---", lines)                          # "---" not joined to next row
+        clean, _ = sw.clean_wikitext(self.fx("henderson_p25_table_opened_in_header")["raw"])
+        self.assertEqual(clean, "Jam .35\nSugar .25")                  # '{|' was in the header
+
+    def test_illegible_and_uncertain_conventions(self):
+        clean, info = sw.clean_wikitext(self.fx("henderson_p24_table_illegible_uncertain")["raw"])
+        self.assertIn("Glycothymoline &\n", clean + "\n")
+        self.assertIn("Cork boxes 4 ---", clean)
+        self.assertTrue(info["contains_illegible"] and info["uncertain_reading"])
+        clean, info = sw.clean_wikitext(self.fx("henderson_p22_illegible_template")["raw"])
+        self.assertIn("has tip habit", clean)
+        self.assertTrue(info["contains_illegible"])
+
+    def test_title_page_and_longdash(self):
+        self.assertEqual(sw.clean_wikitext(self.fx("laugesen_p1_title_double_underline")["raw"])[0],
+                         "Diary\nof\nT. C. E. Laugesen")
+        self.assertIn("place — Ridges", sw.clean_wikitext(self.fx("laugesen_p16_longdash")["raw"])[0])
+
+
+class TemplatePolicy(unittest.TestCase):
+    def test_whitelisted_templates_dropped_without_flag(self):
+        clean, info = sw.clean_wikitext("{{c/s}}First line of text{{c/e}}{{nop}}\n{{rule|8em|margin-tb=2em}}Second line{{nopt}}")
+        self.assertEqual(clean, "First line of text\nSecond line")
+        self.assertEqual(sw.quality_flags(clean, info, 3, 3), [])
+
+    def test_unknown_template_flagged_never_silent(self):
+        clean, info = sw.clean_wikitext("A long enough line with {{mystery|some text}} and {{bare}} in it.")
+        flags = sw.quality_flags(clean, info, 3, 3)
+        self.assertIn("unknown_template:mystery", flags)
+        self.assertIn("unknown_template:bare", flags)
+        self.assertEqual(info["dropped_text_templates"], 1)            # only the one carrying text
+
+    def test_many_templates_dropped_counts_only_text_templates(self):
+        raw = "Line of text " + "{{nop}}" * 6 + " and " + "{{x1|a}}{{x2|b}}{{x3|c}}{{x4|d}}{{x5|e}}"
+        _, info = sw.clean_wikitext(raw)
+        self.assertEqual(info["dropped_text_templates"], 5)
+        _, info2 = sw.clean_wikitext("Line of text " + "{{nop}}" * 6 + " end of the line here.")
+        self.assertEqual(info2["dropped_text_templates"], 0)
+        self.assertNotIn("many_templates_dropped",
+                         sw.quality_flags("Line of text end of the line here.", info2, 3, 3))
+
+    def test_table_cell_attributes_and_header_cells(self):
+        clean, _ = sw.clean_wikitext('{|\n! Item !! Cost\n|-\n| style="x" | Tea || .20\n|}')
+        self.assertEqual(clean, "Item Cost\nTea .20")
+
+
+class Exclusions(unittest.TestCase):
+    setUp, tearDown, collect = T.setUp, T.tearDown, T.collect
+
+    def test_excluded_page_listed_as_removed(self):
+        self.collect("Index:Letter A.djvu")
+        ex = Path(self.tmp.name) / "exclude.csv"
+        ex.write_text("work,page_no,reason\nLetter_A.djvu,1,cover with printed text\nNope.pdf,3,x\n",
+                      encoding="utf-8")
+        buf = io.StringIO()
+        with mock.patch.object(sw, "EXCLUDE_PATH", ex), redirect_stdout(buf):
+            sw.cmd_clean(3)
+        removed = read_csv(self.out / "labels_removed.csv")
+        excl = [r for r in removed if r["page_no"] == "1"]
+        self.assertEqual(len(excl), 1)
+        self.assertTrue(excl[0]["flags"].startswith("excluded: cover with printed text"))
+        self.assertNotIn("1", [r["page_no"] for r in read_csv(self.out / "labels_clean.csv")])
+        rep = json.loads((self.out / "clean_report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep["excluded"], 1)
+        self.assertEqual(rep["exclusions_not_found"], [["Nope.pdf", "3"]])
+        self.assertIn("WARNING", buf.getvalue())
+
+    def test_missing_exclusion_file_means_none(self):
+        self.assertEqual(sw.load_exclusions(Path(self.tmp.name) / "missing.csv"), {})
+
+    def test_real_exclusion_file(self):
+        ex = sw.load_exclusions(REPO / "config" / "wikisource_exclude.csv")
+        self.assertEqual(ex, {("Field_Notes_of_Junius_Henderson_Notebook_1.djvu", "1"):
+                              "cover with printed enclosure text",
+                              ("Diary_of_T._C._E._Laugesen.pdf", "*"):
+                              "typescript, not handwriting; raw kept for an optional typed control"})
+
+    def test_star_excludes_whole_work(self):
+        self.collect("Index:Letter A.djvu")
+        self.collect("Index:Notebook B.pdf")
+        ex = Path(self.tmp.name) / "exclude.csv"
+        ex.write_text('work,page_no,reason\nLetter_A.djvu,*,"typescript, not handwriting"\n',
+                      encoding="utf-8")
+        buf = io.StringIO()
+        with mock.patch.object(sw, "EXCLUDE_PATH", ex), redirect_stdout(buf):
+            sw.cmd_clean(3)
+        removed = [r for r in read_csv(self.out / "labels_removed.csv") if r["work"] == "Letter_A.djvu"]
+        self.assertEqual(sorted(r["page_no"] for r in removed), ["1", "2"])   # every page of the work
+        self.assertTrue(all(r["flags"].startswith("excluded: typescript, not handwriting") for r in removed))
+        kept = read_csv(self.out / "labels_clean.csv")
+        self.assertEqual({r["work"] for r in kept}, {"Notebook_B.pdf"})       # other works untouched
+        rep = json.loads((self.out / "clean_report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep["excluded"], 2)
+        self.assertEqual(rep["exclusions_not_found"], [])
+        self.assertNotIn("WARNING", buf.getvalue())
 
 
 if __name__ == "__main__":
