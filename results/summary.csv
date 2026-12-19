@@ -1,0 +1,2 @@
+model,pretrained_or_trained,dataset,n,cer_raw,wer_raw,cer_norm,wer_norm,ci,time_median_s,time_mean_s,hardware,date
+tesseract,pretrained,iam_line_test,2915,0.5628786371054413,0.9145038756700474,0.5245352337863352,0.8897124887690926,"cer_raw [0.5527,0.5731]; wer_raw [0.9079,0.9214]; cer_norm [0.5138,0.5355]; wer_norm [0.8805,0.8989]",0.4251842000230681,0.4569822539281564,"Windows 10, CPU: Intel64 Family 6 Model 140 Stepping 1, GenuineIntel",2026-12-19

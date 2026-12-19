@@ -9,3 +9,4 @@ opencv-python
 Pillow
 pytest
 rapidfuzz
+pytesseract
