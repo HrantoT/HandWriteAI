@@ -77,7 +77,7 @@ HandWriteAI/                      <- repo root (the parent folder only holds set
       eda/                        EDA charts + eda_summary.txt
   models/                         (git-ignored) trained weights go here
   tests/
-    test_scrape_wikisource.py     22 mocked tests for scrape_wikisource.py (no network, temp folders only)
+    test_scrape_wikisource.py     51 mocked tests for scrape_wikisource.py (no network, temp folders only)
 ```
 
 ## Commands (PowerShell, from the repo root, venv active)
@@ -104,11 +104,11 @@ python src/scrape_loc.py --list | --item <id> [--n 10] [--zip <file>]
 # never put the user's email in without their OK.
 python src/scrape_wikisource.py --check --contact <contact>
 python src/scrape_wikisource.py --find "handwritten" --contact <contact>        # lists Index: works
-python src/scrape_wikisource.py --collect "Index:<title>" --max-pages 40 --contact <contact>
+python src/scrape_wikisource.py --collect "Index:<title>" --max-pages 40 [--min-quality 3] --contact <contact>
 python src/scrape_wikisource.py --clean [--min-quality 3]                       # 3 = proofread, 4 = validated
 streamlit run app.py                        # once app.py exists (Part II)
 
-python -m pytest tests -q                   # 22 tests, no network, no writes to dataset/
+python -m pytest tests -q                   # 51 tests, no network, no writes to dataset/
 ```
 
 Part II scripts (`training.py`, `evaluation.py`, `prediction.py`) have no CLI yet; add their commands here when they are written.
@@ -116,7 +116,8 @@ Part II scripts (`training.py`, `evaluation.py`, `prediction.py`) have no CLI ye
 ## Wikisource notes
 
 - The user picks which works to collect after looking at the scans; much of Wikisource is printed. Do not choose works for them.
-- Single-image works (no `Page:<name>/<n>` pages) are skipped by `--collect` with a "SKIPPED" message.
+- `--collect` lists pages with `list=proofreadpagesinindex` (Index order), so it handles PDF/DjVu works (`Page:X.djvu/<n>`) and works built from separate image files (`Page:X 01.jpg`, `Page:X, p.1.png`; image = `File:X.jpg` itself, `page_no` = position in the Index). It reads each page's quality first and downloads only pages at `--min-quality` (default 3) or above, up to `--max-pages`; it prints how many were skipped for quality. An Index with no pages, or none at the quality, is "SKIPPED" and nothing is saved.
+- Exclusion reasons must not contain `;` (it separates the `flags` column); `load_exclusions` refuses such a file.
 - Cleaning rules: `[?]`, `[sic]`, `[illegible]`, `[...]`, `[…]`, `[blank]` are removed from the text (the word before `[?]`/`[sic]` is kept). `{{gap}}` becomes a space; block templates (`c`, `center`, `right`, `r`, `left`) and block tags (`div`, `p`, ...) become line breaks; inline tags are removed without a separator.
 - Flags (kept pages, not removed): `uncertain_reading` (had `[?]`/`(?)`), `contains_illegible` (had `[illegible]`/`{illegible text}`/`{{illegible}}`/`[...]`/`[blank]`), `has_strikethrough`, `glued_words` (regex `[a-z][.,;:][A-Z]`), `leftover_markup` (real wiki/HTML symbols only), `unknown_template:<name>`, `many_non_ascii`, `many_templates_dropped` (5+ dropped templates that carried text), `no_quality_tag`.
 - `clean_report.json` also holds `out_of_vocab_chars` (characters of kept pages not in the 79-char IAM train vocabulary, with counts and pages; labels are not edited) and `examples` (raw snippet vs cleaned text for up to 3 pages changed by the marker / glue rules). How to treat OOV characters at evaluation time is not decided yet.

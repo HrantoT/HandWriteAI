@@ -10,13 +10,17 @@ so this set is TEST-ONLY (see CLAUDE.md decisions).
 Steps (run in this order, from the repo root, venv active):
   python src/scrape_wikisource.py --check  --contact you@example.com
   python src/scrape_wikisource.py --find "handwritten letters" --contact you@example.com
-  python src/scrape_wikisource.py --collect "Index:Some work.pdf" --max-pages 40 --contact you@example.com
+  python src/scrape_wikisource.py --collect "Index:Some work.pdf" --max-pages 40 --min-quality 3 --contact you@example.com
   python src/scrape_wikisource.py --clean
 
 Each work is saved in its own folder, dataset/wikisource/<safe_work_name>/ (labels_raw.csv +
 images/), so collecting several works never overwrites earlier ones. --clean reads every work
 folder and writes one combined labels_clean.csv, labels_removed.csv and clean_report.json in
 dataset/wikisource/. Paths are built from the repo root, so the script works from any folder.
+
+--collect lists pages with list=proofreadpagesinindex (Index order; works for PDF/DjVu works and
+for works made of separate image files, Page:X 01.jpg), reads each page's quality level first and
+downloads only pages at --min-quality (default 3) or above, up to --max-pages.
 
 Politeness: descriptive User-Agent with a contact, 1.5 s between requests,
 maxlag=5, back-off on 429/503, stops on 403 (never tries to get around it).
@@ -346,40 +350,69 @@ def safe_work_name(name):
     return safe[:100] or "work"
 
 
-def cmd_collect(session, index_title, max_pages):
-    ids = namespace_ids(session)
+IMAGE_EXT_RE = re.compile(r"\.(?:png|jpe?g|gif|tiff?|webp)$", re.I)   # Page:X.png = one image file
+
+
+def list_index_pages(session, index_title):
+    """All Page: pages of an Index, in the Index's own page order: [(title, page_no)].
+    Works for PDF/DjVu works (Page:X.djvu/<n>) and for works built from separate image files
+    (Page:X 01.jpg). page_no = the /<n> of the title, else the position in the list (1-based)."""
+    pages = []
+    for data in api_all(session, action="query", list="proofreadpagesinindex",
+                        prppiititle=index_title, prppiiprop="ids|title"):
+        for p in data.get("query", {}).get("proofreadpagesinindex", []):
+            pos = p.get("pageoffset") or len(pages) + 1
+            pages.append((p["title"], page_no(p["title"]) or pos))
+    return pages
+
+
+def cmd_collect(session, index_title, max_pages, min_quality=3):
+    """Save up to max_pages pages of one Index whose quality level is >= min_quality.
+    The quality level is read from each page's wikitext BEFORE any image is downloaded;
+    pages below it (or without a quality tag) are skipped and counted."""
     name = index_title.split(":", 1)[1] if index_title.startswith("Index:") else index_title
-    titles = []
-    for data in api_all(session, action="query", list="allpages", apnamespace=ids["Page"],
-                        apprefix=name + "/", aplimit=500):
-        titles += [p["title"] for p in data["query"]["allpages"]]
-    if not titles:
-        print(f"SKIPPED {index_title}: it has no 'Page:{name}/<number>' pages. This is usually a "
-              "single-image work, which this script does not handle. Nothing was saved.")
+    index_title = "Index:" + name
+    pages = list_index_pages(session, index_title)
+    if not pages:
+        print(f"SKIPPED {index_title}: the Index lists no Page: pages. Nothing was saved.")
         return None
-    titles = sorted(titles, key=lambda t: page_no(t) or 0)
-    print(f"{len(titles)} Page: pages under {index_title}; taking up to {max_pages}")
-    titles = titles[:max_pages]
-    work_dir = OUT / safe_work_name(name)
-    (work_dir / "images").mkdir(parents=True, exist_ok=True)
-    rows = []
-    for i in range(0, len(titles), 20):
-        batch = titles[i:i + 20]
-        data = api(session, action="query", titles="|".join(batch), prop="revisions",
+    print(f"{len(pages)} Page: pages in {index_title}; taking up to {max_pages} "
+          f"at quality >= {min_quality} ({QUALITY_NAMES.get(min_quality, min_quality)})")
+    rows, skipped_quality, no_tag, missing = [], 0, 0, 0
+    for i in range(0, len(pages), 20):
+        if len(rows) >= max_pages:
+            break
+        batch = pages[i:i + 20]
+        data = api(session, action="query", titles="|".join(t for t, _ in batch), prop="revisions",
                    rvprop="content|ids", rvslots="main")
-        for p in data["query"]["pages"]:
-            if p.get("missing"):
+        q = data["query"]
+        alias = {n["from"]: n["to"] for n in q.get("normalized", [])}
+        by_title = {p["title"]: p for p in q.get("pages", [])}
+        for title, no in batch:                                   # keep the Index order
+            if len(rows) >= max_pages:
+                break
+            p = by_title.get(alias.get(title, title))
+            if not p or p.get("missing") or not p.get("revisions"):
+                missing += 1                                      # page not created yet
                 continue
             rev = p["revisions"][0]
             raw = rev["slots"]["main"]["content"]
-            rows.append({"index_title": index_title, "title": p["title"],
-                         "page_no": page_no(p["title"]), "revid": rev["revid"],
-                         "quality": parse_quality(raw), "image_file": "", "image_url": "",
+            level = parse_quality(raw)
+            if level is None or level < min_quality:
+                skipped_quality += 1
+                no_tag += level is None
+                continue
+            rows.append({"index_title": index_title, "title": p["title"], "page_no": no,
+                         "revid": rev["revid"], "quality": level, "image_file": "", "image_url": "",
                          "raw_wikitext": raw})
+    print(f"skipped {skipped_quality} pages below quality {min_quality}"
+          + (f" ({no_tag} without a quality tag)" if no_tag else "")
+          + (f"; {missing} pages not created yet" if missing else ""))
     if not rows:
-        print(f"SKIPPED {index_title}: all listed Page: pages were missing. Nothing was saved.")
+        print(f"SKIPPED {index_title}: no page at quality >= {min_quality}. Nothing was saved.")
         return None
-    rows.sort(key=lambda r: r["page_no"] or 0)
+    work_dir = OUT / safe_work_name(name)
+    (work_dir / "images").mkdir(parents=True, exist_ok=True)
     for r in rows:
         r["image_file"], r["image_url"] = fetch_image(session, r["title"], r["page_no"], work_dir)
     with open(work_dir / "labels_raw.csv", "w", newline="", encoding="utf-8") as f:
@@ -392,15 +425,25 @@ def cmd_collect(session, index_title, max_pages):
 
 
 def fetch_image(session, page_title, number, work_dir):
-    """Scan image for one Page: page, via the File: page's page-N thumbnail. Returns (file, url)."""
+    """Scan image for one Page: page (1,600 px thumbnail). Returns (file, url).
+    Page:X.djvu/<n> or Page:X.pdf/<n> -> page <n> of File:X.djvu / File:X.pdf;
+    Page:X.png / Page:X.jpg (no /<n>) -> File:X.png itself. `number` names the saved file."""
     if number is None:
         return "", ""
-    file_title = "File:" + page_title.split(":", 1)[1].rsplit("/", 1)[0]
-    data = api(session, action="query", titles=file_title, prop="imageinfo", iiprop="url",
-               iiurlwidth=1600, iiurlparam=f"page{number}-1600px")
+    name = page_title.split(":", 1)[1]
+    n_in_title = page_no(page_title)
+    if n_in_title is None and IMAGE_EXT_RE.search(name):                 # separate image file
+        data = api(session, action="query", titles="File:" + name, prop="imageinfo",
+                   iiprop="url", iiurlwidth=1600)
+    elif n_in_title is not None:                                         # page of a PDF / DjVu
+        data = api(session, action="query", titles="File:" + name.rsplit("/", 1)[0],
+                   prop="imageinfo", iiprop="url", iiurlwidth=1600,
+                   iiurlparam=f"page{n_in_title}-1600px")
+    else:
+        return "", ""
     pages = data["query"]["pages"]
     info = (pages[0].get("imageinfo") or [{}])[0] if pages else {}
-    url = info.get("thumburl") or ""
+    url = info.get("thumburl") or info.get("url") or ""                  # small originals: no thumb
     if not url:
         return "", ""
     r = session.get(url, timeout=60)
@@ -484,8 +527,12 @@ def load_exclusions(path=None):
     if not path.exists():
         return {}
     with open(path, encoding="utf-8", newline="") as f:
-        return {(r["work"].strip(), str(r["page_no"]).strip()): r["reason"].strip()
-                for r in csv.DictReader(f) if r.get("work")}
+        out = {(r["work"].strip(), str(r["page_no"]).strip()): r["reason"].strip()
+               for r in csv.DictReader(f) if r.get("work")}
+    bad = [k for k, reason in out.items() if ";" in reason]
+    if bad:                                     # ";" separates flags in labels_*.csv
+        sys.exit(f"{path}: a reason must not contain ';' (it separates the flags column): {bad}")
+    return out
 
 
 def cmd_clean(min_level):
@@ -554,7 +601,7 @@ def main():
     ap.add_argument("--collect", metavar="INDEX_TITLE")
     ap.add_argument("--max-pages", type=int, default=40)
     ap.add_argument("--clean", action="store_true")
-    ap.add_argument("--min-quality", type=int, default=3, help="3 = proofread, 4 = validated")
+    ap.add_argument("--min-quality", type=int, default=3, help="--collect and --clean: 3 = proofread (default), 4 = validated")
     a = ap.parse_args()
     if a.clean:
         return cmd_clean(a.min_quality)
@@ -566,7 +613,7 @@ def main():
     elif a.find:
         cmd_find(s, a.find)
     elif a.collect:
-        cmd_collect(s, a.collect, a.max_pages)
+        cmd_collect(s, a.collect, a.max_pages, a.min_quality)
     else:
         ap.print_help()
 

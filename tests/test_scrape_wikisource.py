@@ -21,11 +21,16 @@ def read_csv(path):
     with open(path, encoding="utf-8", newline="") as f:
         return list(csv.DictReader(f))
 
-WORKS = {  # prefix -> list of Page: titles
-    "Letter A.djvu/": ["Page:Letter A.djvu/2", "Page:Letter A.djvu/1"],
-    "Notebook B.pdf/": ["Page:Notebook B.pdf/1"],
-    "Single note.jpg/": [],
-    "Diary C.djvu/": ["Page:Diary C.djvu/1", "Page:Diary C.djvu/2", "Page:Diary C.djvu/3", "Page:Diary C.djvu/4"],
+MRS = "Letter to Mrs. Munday, 22 March 1876"
+NB = "John Hill Munday's notebook"
+WORKS = {  # Index title -> Page: titles in Index order (as list=proofreadpagesinindex gives them)
+    "Index:Letter A.djvu": ["Page:Letter A.djvu/1", "Page:Letter A.djvu/2"],
+    "Index:Notebook B.pdf": ["Page:Notebook B.pdf/1"],
+    "Index:Empty index.djvu": [],
+    "Index:Diary C.djvu": ["Page:Diary C.djvu/1", "Page:Diary C.djvu/2", "Page:Diary C.djvu/3", "Page:Diary C.djvu/4"],
+    # Works built from separate image files (real title patterns from en.wikisource, Dec 2026)
+    "Index:" + MRS: [f"Page:{MRS}, p.{n}.png" for n in range(1, 5)],
+    "Index:" + NB: [f"Page:{NB} {n:02d}.jpg" for n in range(1, 8)],
 }
 Q3 = '<noinclude><pagequality level="3" user="x" /></noinclude>'
 TEXT = {
@@ -36,7 +41,19 @@ TEXT = {
     "Page:Diary C.djvu/2": Q3 + "We met Mr. Hobbs [?] at the station in the rain.",
     "Page:Diary C.djvu/3": Q3 + "I shall write every 48 hours.{{gap}}{{gap}}Yrs. truly\n\n{{right|J. M. Sims}}",
     "Page:Diary C.djvu/4": Q3 + "The word here is [illegible] but the rest is clear.",
+    f"Page:{MRS}, p.1.png": Q3 + "{{right|Melbourne, 22nd March 1876.}}\nMy dear Mrs. Munday,\nI received your kind letter of the 4th.",
+    f"Page:{MRS}, p.2.png": '<noinclude><pagequality level="4" user="x" /></noinclude>and I am glad to hear that all are well at home.',
+    f"Page:{MRS}, p.3.png": '<noinclude><pagequality level="1" user="x" /></noinclude>We have had a very dry summer here [?] this year.',
+    f"Page:{MRS}, p.4.png": Q3 + "Believe me ever yours sincerely\n{{right|J. H. Munday}}",
+    f"Page:{NB} 01.jpg": '<noinclude><pagequality level="0" user="x" /></noinclude>',
+    f"Page:{NB} 02.jpg": Q3 + "Jan 3rd 1868. Left Sydney for the diggings with two mates.",
+    f"Page:{NB} 03.jpg": '<noinclude><pagequality level="2" user="x" /></noinclude>Paid for flour and tea 4/6 at the store.',
+    # 04 not created yet (reported as missing)
+    f"Page:{NB} 05.jpg": "Text typed without a pagequality tag at all, long enough.",
+    f"Page:{NB} 06.jpg": Q3 + "Rain all day. Stayed in the tent and mended boots.",
+    f"Page:{NB} 07.jpg": '<noinclude><pagequality level="4" user="x" /></noinclude>Struck gold in the creek bed below the falls.',
 }
+SMALL = {f"Page:{NB} 07.jpg"}      # original narrower than 1,600 px: API gives url but no thumburl
 
 
 class Resp:
@@ -58,15 +75,31 @@ def fake_get(self, url, params=None, timeout=None):
     p = params
     if p.get("meta") == "siteinfo":
         return Resp(data={"query": {"namespaces": {"104": {"canonical": "Page"}, "106": {"canonical": "Index"}}}})
-    if p.get("list") == "allpages":
-        return Resp(data={"query": {"allpages": [{"title": t} for t in WORKS[p["apprefix"]]]}})
+    if p.get("list") == "proofreadpagesinindex":
+        assert p["prppiiprop"] == "ids|title"
+        return Resp(data={"batchcomplete": True, "query": {"proofreadpagesinindex": [
+            {"pageoffset": i, "pageid": 3187100 + i, "title": t}
+            for i, t in enumerate(WORKS[p["prppiititle"]], 1)]}})
     if p.get("prop") == "revisions":
-        pages = [{"title": t, "revisions": [{"revid": 100 + i, "slots": {"main": {"content": TEXT[t]}}}]}
+        pages = [{"ns": 104, "title": t, "missing": True} if t not in TEXT else
+                 {"pageid": 4000 + i, "ns": 104, "title": t,
+                  "revisions": [{"revid": 100 + i, "parentid": 99, "slots": {"main": {
+                      "contentmodel": "proofread-page", "contentformat": "text/x-wiki", "content": TEXT[t]}}}]}
                  for i, t in enumerate(p["titles"].split("|"))]
-        return Resp(data={"query": {"pages": pages}})
+        return Resp(data={"batchcomplete": True, "query": {"pages": pages[::-1]}})   # API order != asked order
     if p.get("prop") == "imageinfo":
-        n = p["iiurlparam"].split("-")[0][4:]
-        return Resp(data={"query": {"pages": [{"imageinfo": [{"thumburl": f"https://upload.example/{n}.png"}]}]}})
+        f = p["titles"][5:]
+        if "iiurlparam" in p:                                      # page n of a PDF / DjVu
+            n = p["iiurlparam"].split("-")[0][4:]
+            thumb = f"https://upload.example/page{n}-1600px-{f}.jpg"
+        else:                                                      # a single image file
+            assert re.search(r"\.(png|jpg)$", f), f
+            thumb = f"https://upload.example/thumb/1600px-{f}"
+        info = {"url": f"https://upload.example/orig/{f}", "descriptionurl": "https://x/File:" + f}
+        if p["titles"][5:] not in {t[5:] for t in SMALL}:
+            info["thumburl"], info["thumbwidth"] = thumb, 1600
+        return Resp(data={"query": {"pages": [{"ns": 6, "title": p["titles"], "imagerepository": "local",
+                                               "imageinfo": [info]}]}})
     raise AssertionError(f"unexpected call {p}")
 
 
@@ -86,10 +119,11 @@ class T(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
-    def collect(self, title):
+    def collect(self, title, max_pages=40, min_quality=0):
+        # min_quality=0 here (CLI default is 3) so the --clean tests still see low-quality pages
         buf = io.StringIO()
         with redirect_stdout(buf):
-            res = sw.cmd_collect(sw.make_session("test-contact"), title, 40)
+            res = sw.cmd_collect(sw.make_session("test-contact"), title, max_pages, min_quality)
         return res, buf.getvalue()
 
     def test_out_path_from_repo_root(self):            # fix 4 (module value, not the patched one)
@@ -104,15 +138,91 @@ class T(unittest.TestCase):
         self.assertEqual(b, self.out / "Notebook_B.pdf")
         ra = read_csv(a / "labels_raw.csv")
         self.assertEqual([r["page_no"] for r in ra], ["1", "2"])
-        self.assertTrue((a / "images" / "p0001.png").exists())
-        self.assertTrue((b / "images" / "p0001.png").exists())   # same name, no clash
+        self.assertTrue((a / "images" / "p0001.jpg").exists())
+        self.assertTrue((b / "images" / "p0001.jpg").exists())   # same name, no clash
         self.assertEqual(len(read_csv(b / "labels_raw.csv")), 1)
 
-    def test_single_image_work_skipped(self):          # fix 2
-        res, out = self.collect("Index:Single note.jpg")
+    def test_empty_index_skipped(self):
+        res, out = self.collect("Index:Empty index.djvu")
         self.assertIsNone(res)
         self.assertIn("SKIPPED", out)
-        self.assertFalse((self.out / "Single_note.jpg").exists())
+        self.assertFalse((self.out / "Empty_index.djvu").exists())
+
+    def test_pages_listed_with_proofreadpagesinindex(self):
+        self.collect("Index:Letter A.djvu")
+        lists = [c[1] for c in fake_get.calls if c[1].get("list")]
+        self.assertEqual(lists[0]["list"], "proofreadpagesinindex")
+        self.assertEqual(lists[0]["prppiititle"], "Index:Letter A.djvu")
+        self.assertNotIn("allpages", {c[1].get("list") for c in fake_get.calls})
+
+    def test_pdf_page_image_uses_page_param(self):
+        self.collect("Index:Letter A.djvu")
+        ii = [c[1] for c in fake_get.calls if c[1].get("prop") == "imageinfo"]
+        self.assertEqual([(c["titles"], c["iiurlparam"]) for c in ii],
+                         [("File:Letter A.djvu", "page1-1600px"), ("File:Letter A.djvu", "page2-1600px")])
+
+    def test_image_file_work_letter(self):             # Page:X, p.N.png -> File:X, p.N.png itself
+        res, out = self.collect("Index:" + MRS, min_quality=3)
+        self.assertEqual(res, self.out / sw.safe_work_name(MRS))
+        rows = read_csv(res / "labels_raw.csv")
+        self.assertEqual([r["page_no"] for r in rows], ["1", "2", "4"])      # position in the Index
+        self.assertEqual([r["quality"] for r in rows], ["3", "4", "3"])
+        self.assertEqual([r["image_file"] for r in rows],
+                         ["images/p0001.png", "images/p0002.png", "images/p0004.png"])
+        ii = [c[1] for c in fake_get.calls if c[1].get("prop") == "imageinfo"]
+        self.assertEqual([c["titles"] for c in ii], [f"File:{MRS}, p.{n}.png" for n in (1, 2, 4)])
+        self.assertTrue(all("iiurlparam" not in c for c in ii))           # not "page N of a PDF"
+        self.assertEqual(rows[0]["image_url"], f"https://upload.example/thumb/1600px-{MRS}, p.1.png")
+        self.assertIn("skipped 1 pages below quality 3", out)
+        self.assertTrue((res / "images" / "p0004.png").exists())
+        self.assertFalse((res / "images" / "p0003.png").exists())
+
+    def test_image_file_work_notebook_quality_before_download(self):
+        res, out = self.collect("Index:" + NB, min_quality=3)
+        rows = read_csv(res / "labels_raw.csv")
+        self.assertEqual([r["title"] for r in rows], [f"Page:{NB} {n}.jpg" for n in ("02", "06", "07")])
+        self.assertEqual([r["page_no"] for r in rows], ["2", "6", "7"])
+        self.assertEqual([r["image_file"] for r in rows],
+                         ["images/p0002.jpg", "images/p0006.jpg", "images/p0007.jpg"])
+        self.assertEqual(rows[2]["image_url"], f"https://upload.example/orig/{NB} 07.jpg")  # no thumb
+        # only kept pages were asked for images / downloaded
+        ii = [c[1]["titles"] for c in fake_get.calls if c[1].get("prop") == "imageinfo"]
+        self.assertEqual(ii, [f"File:{NB} {n}.jpg" for n in ("02", "06", "07")])
+        downloads = [c[0] for c in fake_get.calls if c[0] != sw.API]
+        self.assertEqual(len(downloads), 3)
+        first_ii = next(i for i, c in enumerate(fake_get.calls) if c[1].get("prop") == "imageinfo")
+        last_rev = max(i for i, c in enumerate(fake_get.calls) if c[1].get("prop") == "revisions")
+        self.assertLess(last_rev, first_ii)                                # quality read first
+        self.assertIn("skipped 3 pages below quality 3 (1 without a quality tag)", out)
+        self.assertIn("1 pages not created yet", out)
+
+    def test_max_pages_counts_kept_pages_only(self):
+        res, out = self.collect("Index:" + NB, max_pages=2, min_quality=3)
+        rows = read_csv(res / "labels_raw.csv")
+        self.assertEqual([r["page_no"] for r in rows], ["2", "6"])
+        self.assertEqual(len([c for c in fake_get.calls if c[0] != sw.API]), 2)
+
+    def test_min_quality_4(self):
+        res, out = self.collect("Index:" + NB, min_quality=4)
+        self.assertEqual([r["page_no"] for r in read_csv(res / "labels_raw.csv")], ["7"])
+        self.assertIn("skipped 5 pages below quality 4", out)
+
+    def test_nothing_at_quality_saves_nothing(self):
+        res, out = self.collect("Index:" + NB, min_quality=5)
+        self.assertIsNone(res)
+        self.assertIn("SKIPPED", out)
+        self.assertFalse((self.out / sw.safe_work_name(NB)).exists())
+        self.assertFalse([c for c in fake_get.calls if c[1].get("prop") == "imageinfo"])
+
+    def test_main_passes_min_quality_to_collect(self):
+        argv = ["x", "--collect", "Index:" + NB, "--max-pages", "5", "--min-quality", "4", "--contact", "c"]
+        with mock.patch.object(sw.sys, "argv", argv), mock.patch.object(sw, "cmd_collect") as cc:
+            sw.main()
+        self.assertEqual(cc.call_args.args[1:], ("Index:" + NB, 5, 4))
+        with mock.patch.object(sw.sys, "argv", argv[:5] + ["--contact", "c"]), \
+                mock.patch.object(sw, "cmd_collect") as cc:
+            sw.main()
+        self.assertEqual(cc.call_args.args[3], 3)                          # default --min-quality
 
     def test_clean_combines_all_works(self):           # fix 1 (clean)
         self.collect("Index:Letter A.djvu")
@@ -126,7 +236,7 @@ class T(unittest.TestCase):
         self.assertEqual(len(kept), 2)
         self.assertEqual(len(removed), 1)                # quality 1 < 3
         self.assertIn("quality_1_below_3", removed[0]["flags"])
-        self.assertEqual(kept[0]["image_file"], "Letter_A.djvu/images/p0001.png")
+        self.assertEqual(kept[0]["image_file"], "Letter_A.djvu/images/p0001.jpg")
         self.assertTrue((self.out / kept[0]["image_file"]).exists())
         self.assertIn("today", kept[0]["text"])          # {{c|today}} kept
         self.assertEqual(rep["works"], 2)
@@ -425,7 +535,30 @@ class Exclusions(unittest.TestCase):
         self.assertEqual(ex, {("Field_Notes_of_Junius_Henderson_Notebook_1.djvu", "1"):
                               "cover with printed enclosure text",
                               ("Diary_of_T._C._E._Laugesen.pdf", "*"):
-                              "typescript, not handwriting; raw kept for an optional typed control"})
+                              "typescript, not handwriting - raw kept for an optional typed control"})
+
+    def test_real_exclusion_reasons_have_no_semicolon(self):
+        # ";" separates the flags column of labels_clean/removed.csv: a reason must stay one flag
+        with open(REPO / "config" / "wikisource_exclude.csv", encoding="utf-8", newline="") as f:
+            for r in csv.DictReader(f):
+                self.assertNotIn(";", r["reason"], r)
+
+    def test_reason_with_semicolon_rejected(self):
+        ex = Path(self.tmp.name) / "exclude.csv"
+        ex.write_text('work,page_no,reason\nX.pdf,*,"typed; not handwriting"\n', encoding="utf-8")
+        with self.assertRaises(SystemExit) as cm:
+            sw.load_exclusions(ex)
+        self.assertIn("';'", str(cm.exception))
+
+    def test_excluded_reason_is_one_flag(self):
+        self.collect("Index:Letter A.djvu")
+        ex = Path(self.tmp.name) / "exclude.csv"
+        ex.write_text('work,page_no,reason\nLetter_A.djvu,*,"typescript, not handwriting - raw kept"\n',
+                      encoding="utf-8")
+        with mock.patch.object(sw, "EXCLUDE_PATH", ex), redirect_stdout(io.StringIO()):
+            sw.cmd_clean(3)
+        for r in read_csv(self.out / "labels_removed.csv"):
+            self.assertEqual(r["flags"].split(";")[0], "excluded: typescript, not handwriting - raw kept")
 
     def test_star_excludes_whole_work(self):
         self.collect("Index:Letter A.djvu")
