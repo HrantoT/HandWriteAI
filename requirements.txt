@@ -10,5 +10,4 @@ Pillow
 pytest
 rapidfuzz
 pytesseract
-# local CPU build: torch==2.5.1 from https://download.pytorch.org/whl/cpu (see CLAUDE.md)
 torch
