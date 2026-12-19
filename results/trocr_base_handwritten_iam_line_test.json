@@ -1,0 +1,75 @@
+{
+  "model": "trocr_base_handwritten",
+  "pretrained_or_trained": "pretrained (released checkpoint, already fine-tuned on IAM by Microsoft)",
+  "dataset": "iam_line_test",
+  "scores": {
+    "n": 2915,
+    "cer_raw": 0.047207737929387414,
+    "cer_raw_ci": [
+      0.04451717658572281,
+      0.05003771873028028
+    ],
+    "wer_raw": 0.11638579306621419,
+    "wer_raw_ci": [
+      0.11094482063960469,
+      0.12174401131580703
+    ],
+    "cer_norm": 0.04025139047165479,
+    "cer_norm_ci": [
+      0.037744208816016096,
+      0.04306039426306379
+    ],
+    "wer_norm": 0.10157232704402516,
+    "wer_norm_ci": [
+      0.09639453730671868,
+      0.1074394380758731
+    ],
+    "per_work": {
+      "all": {
+        "n": 2915,
+        "cer_raw": 0.047207737929387414,
+        "cer_raw_ci": [
+          0.04451717658572281,
+          0.05003771873028028
+        ],
+        "wer_raw": 0.11638579306621419,
+        "wer_raw_ci": [
+          0.11094482063960469,
+          0.12174401131580703
+        ],
+        "cer_norm": 0.04025139047165479,
+        "cer_norm_ci": [
+          0.037744208816016096,
+          0.04306039426306379
+        ],
+        "wer_norm": 0.10157232704402516,
+        "wer_norm_ci": [
+          0.09639453730671868,
+          0.1074394380758731
+        ]
+      }
+    },
+    "oov_ref_chars": 0
+  },
+  "timing": {
+    "time_median_s": 0.20921350699995855,
+    "time_mean_s": 0.22039533806106593,
+    "n_timed": 2915,
+    "batch_size": 1,
+    "warmup_calls": 1,
+    "hardware": "Linux 6.6.159+, CPU: x86_64, GPU: Tesla T4",
+    "date": "2026-12-19",
+    "checkpoint": "microsoft/trocr-base-handwritten",
+    "decoding": {
+      "num_beams": 1,
+      "do_sample": false,
+      "max_new_tokens": 128
+    },
+    "device": "cuda",
+    "limit": null,
+    "torch": "2.14.1+cu130",
+    "transformers": "5.24.1",
+    "input": "original line images, TrOCR processor (RGB, 384x384), no other preprocessing"
+  },
+  "date": "2026-12-19"
+}
