@@ -1,0 +1,503 @@
+"""Fine-tune TrOCR (microsoft/trocr-base-stage1) on IAM-line train and evaluate it on IAM-line test.
+
+Kind: FINE-TUNED by us, starting from the pre-trained-only checkpoint microsoft/trocr-base-stage1
+(NOT the released microsoft/trocr-base-handwritten, which Microsoft already fine-tuned on IAM).
+- Train split only (6,480 lines). Validation (976 lines) is greedy-decoded after every epoch and
+  only used to pick the best epoch. The test split is scored once, with --eval-only (or at the end
+  of a full run without --no-test). Wikisource is never used here.
+- Same processor and image handling as the pretrained run (notebook section 2): original line image
+  -> PIL grayscale -> RGB -> TrOCRProcessor (384x384). Labels: cleaned IAM text as is.
+- AdamW lr 3e-5 (all weights), weight decay 0.01, linear warm-up 5% then linear decay, fp16 on GPU,
+  batch 8 x gradient accumulation 2, gradient clipping 1.0, seed 42, 4 epochs by default.
+- <out>/best/      model weights + config + processor, written when validation CER improves
+  <out>/last.pt    model, optimizer, scheduler, scaler, RNG states, epoch, log (overwritten each epoch)
+  <out>/training_log.csv, <out>/training_curve.png
+
+    python src/trocr_finetune.py [--out DIR] [--resume] [--epochs 4] [--augment] [--limit N] [--no-test]
+    python src/trocr_finetune.py --out DIR --eval-only        # score best/ on the IAM test split
+
+--limit N uses the first N train and N validation lines (smoke runs) and never touches test.
+"""
+import argparse
+import csv
+import json
+import math
+import random
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image, ImageEnhance
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+import evaluation as ev  # noqa: E402
+
+BASE_CKPT = "microsoft/trocr-base-stage1"
+MODEL_NAME = "trocr_base_finetuned"
+KIND = "fine-tuned (from microsoft/trocr-base-stage1, by us on IAM-line train)"
+DATASET = "iam_line_test"
+GEN = dict(num_beams=1, do_sample=False, max_new_tokens=128)        # same as the pretrained run
+LABELS_CSV = ROOT / "dataset" / "iam" / "labels_clean.csv"
+IMAGE_DIR = ROOT / "dataset" / "iam"
+COLAB_OUT = Path("/content/drive/MyDrive/HandWriteAI_checkpoints/trocr_ft")
+LOG_FIELDS = ["epoch", "train_loss", "val_cer", "val_wer", "val_cer_norm", "val_wer_norm", "lr",
+              "seconds", "improved"]
+RUNTIME_KEYS = ("out", "num_workers", "results_dir", "labels_csv", "image_dir", "eval_batch_size", "no_test")
+INPUT_DESC = "original line images, PIL grayscale -> RGB, TrOCR processor (384x384), no other preprocessing"
+
+
+def in_colab():
+    return "google.colab" in sys.modules or Path("/content").is_dir()
+
+
+def default_out():
+    return COLAB_OUT if in_colab() and COLAB_OUT.parent.parent.is_dir() else ROOT / "models" / "trocr_ft"
+
+
+def build_config(a):
+    return {"base_checkpoint": a.base, "seed": a.seed, "epochs": a.epochs, "batch_size": a.batch_size,
+            "grad_accum": a.grad_accum, "lr": a.lr, "weight_decay": a.weight_decay,
+            "warmup_ratio": a.warmup_ratio, "scheduler": "linear warm-up then linear decay",
+            "optimizer": "AdamW (torch), all weights", "clip": a.clip, "fp16": not a.no_fp16,
+            "max_target_tokens": a.max_target_tokens, "augment": a.augment, "limit": a.limit,
+            "generation": GEN, "out": str(a.out or default_out()), "num_workers": a.num_workers,
+            "results_dir": str(a.results_dir), "labels_csv": str(a.labels_csv), "image_dir": str(a.image_dir),
+            "eval_batch_size": a.eval_batch_size, "no_test": a.no_test}
+
+
+def seed_everything(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def rng_state():
+    s = {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state()}
+    if torch.cuda.is_available():
+        s["cuda"] = torch.cuda.get_rng_state_all()
+    return s
+
+
+def set_rng_state(s):
+    random.setstate(s["python"])
+    np.random.set_state(s["numpy"])
+    torch.set_rng_state(s["torch"])
+    if "cuda" in s and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(s["cuda"])
+
+
+# ---------------------------------------------------------------- model / labels
+def configure_model(model, tokenizer):
+    """Special tokens on the config, as in the Hugging Face TrOCR fine-tuning examples."""
+    model.config.decoder_start_token_id = tokenizer.cls_token_id
+    model.config.pad_token_id = tokenizer.pad_token_id
+    model.config.eos_token_id = tokenizer.sep_token_id
+    model.config.vocab_size = model.config.decoder.vocab_size
+    gc = model.generation_config                    # generate() reads these, not model.config
+    gc.decoder_start_token_id = tokenizer.cls_token_id
+    gc.pad_token_id = tokenizer.pad_token_id
+    gc.eos_token_id = tokenizer.sep_token_id
+    return model
+
+
+def load_pretrained(ckpt):
+    """(model, processor) from a Hugging Face id or a local best/ folder (needs network for an id)."""
+    from transformers import TrOCRProcessor, VisionEncoderDecoderModel
+    processor = TrOCRProcessor.from_pretrained(ckpt)
+    model = VisionEncoderDecoderModel.from_pretrained(ckpt)
+    return configure_model(model, processor.tokenizer), processor
+
+
+def encode_labels(tokenizer, texts, max_len):
+    """Token ids of the texts, padded to the longest, padding replaced by -100 (ignored by the loss).
+    Returns (labels, number of texts truncated at max_len)."""
+    full = tokenizer(list(texts), padding=False, truncation=False).input_ids
+    enc = tokenizer(list(texts), padding="longest", truncation=True, max_length=max_len, return_tensors="pt")
+    labels = enc.input_ids.clone()
+    labels[enc.attention_mask == 0] = -100
+    return labels, sum(len(ids) > max_len for ids in full)
+
+
+# ---------------------------------------------------------------- data
+def read_split(labels_csv, split, limit=None):
+    """[(image_path relative to the image dir, transcription)] of one split, in file order."""
+    with open(labels_csv, encoding="utf-8", newline="") as f:
+        rows = [(r["image_path"], r["transcription"]) for r in csv.DictReader(f) if r["split"] == split]
+    return rows[:limit] if limit else rows
+
+
+def load_image(image_dir, rel):
+    return Image.open(Path(image_dir) / rel).convert("L")          # same as notebook section 2
+
+
+def augment_image(img, rng):
+    """Light augmentation (train only, --augment): rotation +-2 deg, width stretch 0.9-1.1,
+    contrast 0.8-1.2. White fill."""
+    w, h = img.size
+    img = img.resize((max(1, round(w * rng.uniform(0.9, 1.1))), h), Image.BILINEAR)
+    img = img.rotate(rng.uniform(-2, 2), resample=Image.BILINEAR, expand=True, fillcolor=255)
+    return ImageEnhance.Contrast(img).enhance(rng.uniform(0.8, 1.2))
+
+
+class LineDataset(torch.utils.data.Dataset):
+    def __init__(self, rows, image_dir, augment=False, seed=0):
+        self.rows, self.image_dir, self.augment, self.seed, self.epoch = rows, image_dir, augment, seed, 0
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, i):
+        rel, text = self.rows[i]
+        img = load_image(self.image_dir, rel)
+        if self.augment:
+            img = augment_image(img, random.Random(self.seed * 1_000_003 + self.epoch * 100_003 + i))
+        return img, text, Path(rel).name
+
+
+class Collate:
+    def __init__(self, processor, max_len):
+        self.processor, self.max_len = processor, max_len
+
+    def __call__(self, batch):
+        imgs, texts, files = zip(*batch)
+        pixel_values = self.processor(images=[im.convert("RGB") for im in imgs], return_tensors="pt").pixel_values
+        labels, n_trunc = encode_labels(self.processor.tokenizer, texts, self.max_len)
+        return {"pixel_values": pixel_values, "labels": labels, "texts": list(texts), "files": list(files),
+                "n_truncated": n_trunc}
+
+
+def make_loader(ds, processor, cfg, shuffle, epoch=0, batch_size=None):
+    g = torch.Generator().manual_seed(cfg["seed"] + epoch)             # same order after a resume
+    return torch.utils.data.DataLoader(ds, batch_size=batch_size or cfg["batch_size"], shuffle=shuffle,
+                                       generator=g if shuffle else None, num_workers=cfg["num_workers"],
+                                       collate_fn=Collate(processor, cfg["max_target_tokens"]),
+                                       pin_memory=torch.cuda.is_available())
+
+
+# ---------------------------------------------------------------- optimisation
+def steps_per_epoch(n_batches, accum):
+    return math.ceil(n_batches / accum)
+
+
+def make_optim(model, cfg, n_batches):
+    from transformers import get_linear_schedule_with_warmup
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+    total = max(1, cfg["epochs"] * steps_per_epoch(n_batches, cfg["grad_accum"]))
+    sched = get_linear_schedule_with_warmup(opt, round(cfg["warmup_ratio"] * total), total)
+    return opt, sched
+
+
+def decoder_inputs(model, labels):
+    """Labels shifted right with decoder_start_token_id, -100 -> pad (what the model does itself)."""
+    from transformers.models.vision_encoder_decoder.modeling_vision_encoder_decoder import shift_tokens_right
+    return shift_tokens_right(labels, model.config.pad_token_id, model.config.decoder_start_token_id)
+
+
+def loss_on_batch(model, batch, device, amp=False):
+    """Token cross-entropy, padding (-100) ignored, mean over real tokens. Computed here, not with
+    out.loss: some transformers versions (seen in 4.57) give VisionEncoderDecoderModel the
+    ForCausalLMLoss fallback, which shifts the already-aligned labels a second time."""
+    labels = batch["labels"].to(device, non_blocking=True)
+    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=amp):
+        logits = model(pixel_values=batch["pixel_values"].to(device, non_blocking=True),
+                       decoder_input_ids=decoder_inputs(model, labels)).logits
+    return torch.nn.functional.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), labels.reshape(-1),
+                                             ignore_index=-100)
+
+
+def optimizer_step(model, opt, sched, scaler, clip):
+    scaler.unscale_(opt)
+    torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
+    scaler.step(opt)
+    scaler.update()
+    sched.step()
+    opt.zero_grad(set_to_none=True)
+
+
+def train_epoch(model, loader, opt, sched, scaler, device, cfg, amp=False):
+    """One epoch with gradient accumulation; returns (mean micro-batch loss, labels truncated)."""
+    model.train()
+    accum, losses, n_trunc, pending = cfg["grad_accum"], [], 0, 0
+    opt.zero_grad(set_to_none=True)
+    for batch in loader:
+        loss = loss_on_batch(model, batch, device, amp)
+        scaler.scale(loss / accum).backward()
+        losses.append(float(loss.detach()))
+        n_trunc += batch["n_truncated"]
+        pending += 1
+        if pending == accum:
+            optimizer_step(model, opt, sched, scaler, cfg["clip"])
+            pending = 0
+    if pending:                                       # last, smaller accumulation group
+        optimizer_step(model, opt, sched, scaler, cfg["clip"])
+    return float(np.mean(losses)), n_trunc
+
+
+@torch.inference_mode()
+def generate_texts(model, processor, pixel_values, device):
+    ids = model.generate(pixel_values.to(device), **GEN)
+    return [t.strip() for t in processor.batch_decode(ids, skip_special_tokens=True)]
+
+
+def predict_loader(model, processor, loader, device):
+    """[(file, reference, prediction)], greedy decoding, fp32."""
+    model.eval()
+    out = []
+    for b in loader:
+        out += list(zip(b["files"], b["texts"], generate_texts(model, processor, b["pixel_values"], device)))
+    return out
+
+
+def val_scores(triples):
+    rows = [ev.score_pair(ref, pred) for _, ref, pred in triples]
+    return {f"val_{k}{s}": ev.micro(rows, v, k) for k in ("cer", "wer") for v, s in (("raw", ""), ("norm", "_norm"))}
+
+
+# ---------------------------------------------------------------- files
+def size_of(path):
+    p = Path(path)
+    return sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) if p.is_dir() else p.stat().st_size
+
+
+def print_size(path):
+    print(f"  wrote {path}  ({size_of(path) / 1e9:.2f} GB)", flush=True)
+
+
+def save_last(path, model, opt, sched, scaler, epoch, cfg, best_cer, log):
+    tmp = Path(str(path) + ".tmp")
+    torch.save({"model": model.state_dict(), "optimizer": opt.state_dict(), "scheduler": sched.state_dict(),
+                "scaler": scaler.state_dict(), "epoch": epoch, "config": cfg, "best_cer": best_cer,
+                "log": log, "rng": rng_state()}, tmp)
+    tmp.replace(path)                                 # a disconnect never leaves half a file
+
+
+def load_last(path):
+    return torch.load(path, map_location="cpu", weights_only=False)
+
+
+def save_best(folder, model, processor, info):
+    """Weights only (safetensors) + config + processor + best_info.json; replaced atomically-ish."""
+    folder = Path(folder)
+    tmp = folder.with_name(folder.name + ".tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    model.save_pretrained(tmp, safe_serialization=True)
+    processor.save_pretrained(tmp)
+    (tmp / "best_info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+    shutil.rmtree(folder, ignore_errors=True)
+    tmp.rename(folder)
+
+
+def append_log(path, row):
+    new = not Path(path).exists()
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=LOG_FIELDS, lineterminator="\n")
+        if new:
+            w.writeheader()
+        w.writerow(row)
+
+
+def plot_curve(log, png):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    ep = [r["epoch"] for r in log]
+    fig, ax1 = plt.subplots(figsize=(8, 4.5))
+    ax1.plot(ep, [r["train_loss"] for r in log], "o-", color="tab:blue", label="train loss (cross-entropy)")
+    ax1.set_xlabel("epoch")
+    ax1.set_ylabel("train loss", color="tab:blue")
+    ax2 = ax1.twinx()
+    ax2.plot(ep, [r["val_cer"] for r in log], "o-", color="tab:red", label="validation CER")
+    ax2.plot(ep, [r["val_wer"] for r in log], "o--", color="tab:orange", label="validation WER")
+    ax2.set_ylabel("validation CER / WER (raw)")
+    fig.legend(loc="upper right")
+    ax1.set_title("TrOCR fine-tuned by us from trocr-base-stage1, IAM-line")
+    fig.tight_layout()
+    fig.savefig(png, dpi=120)
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------- training
+def train(cfg, resume=False, loader_fn=load_pretrained, stop_after=None):
+    """Fine-tune; loader_fn(ckpt) -> (model, processor) (tests pass a tiny random model).
+    stop_after: stop after this epoch (to split a run over Colab sessions; resume later)."""
+    out = Path(cfg["out"])
+    out.mkdir(parents=True, exist_ok=True)
+    last, best, log_csv = out / "last.pt", out / "best", out / "training_log.csv"
+    ckpt = None
+    if resume and last.exists():
+        ckpt = load_last(last)
+        cfg = {**ckpt["config"], **{k: cfg[k] for k in RUNTIME_KEYS}}   # run settings kept, new paths
+        print(f"resumed from {last} (epoch {ckpt['epoch']})")
+        if ckpt["epoch"] >= cfg["epochs"]:
+            print("training already finished; nothing to do")
+            return cfg, ckpt["log"]
+    elif last.exists():
+        raise SystemExit(f"{last} exists; use --resume or another --out")
+
+    seed_everything(cfg["seed"])
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    amp = cfg["fp16"] and device.type == "cuda"
+    model, processor = loader_fn(cfg["base_checkpoint"])
+    model.to(device)
+    train_ds = LineDataset(read_split(cfg["labels_csv"], "train", cfg["limit"]), cfg["image_dir"],
+                           cfg["augment"], cfg["seed"])
+    val_ds = LineDataset(read_split(cfg["labels_csv"], "validation", cfg["limit"]), cfg["image_dir"])
+    val_dl = make_loader(val_ds, processor, cfg, False, batch_size=cfg["eval_batch_size"])
+    n_batches = math.ceil(len(train_ds) / cfg["batch_size"])
+    opt, sched = make_optim(model, cfg, n_batches)
+    scaler = torch.amp.GradScaler(device.type, enabled=amp)
+    start, best_cer, log = 1, float("inf"), []
+    if ckpt:
+        model.load_state_dict(ckpt["model"])
+        opt.load_state_dict(ckpt["optimizer"])
+        sched.load_state_dict(ckpt["scheduler"])
+        scaler.load_state_dict(ckpt["scaler"])
+        set_rng_state(ckpt["rng"])
+        start, best_cer, log = ckpt["epoch"] + 1, ckpt["best_cer"], ckpt["log"]
+
+    print(f"device {device}, fp16 {amp}, params {sum(p.numel() for p in model.parameters()):,}, "
+          f"train {len(train_ds)}, validation {len(val_ds)}, optimizer steps/epoch "
+          f"{steps_per_epoch(n_batches, cfg['grad_accum'])}", flush=True)
+    for epoch in range(start, cfg["epochs"] + 1):
+        t0 = time.time()
+        train_ds.set_epoch(epoch)
+        loss, n_trunc = train_epoch(model, make_loader(train_ds, processor, cfg, True, epoch), opt, sched,
+                                    scaler, device, cfg, amp)
+        scores = val_scores(predict_loader(model, processor, val_dl, device))
+        improved = scores["val_cer"] < best_cer
+        best_cer = min(best_cer, scores["val_cer"])
+        row = {"epoch": epoch, "train_loss": loss, **scores, "lr": opt.param_groups[0]["lr"],
+               "seconds": round(time.time() - t0, 1), "improved": improved}
+        log.append(row)
+        append_log(log_csv, row)
+        print(f"epoch {epoch}/{cfg['epochs']}  loss {loss:.4f}  val CER {scores['val_cer']:.4f}  "
+              f"WER {scores['val_wer']:.4f}  lr {row['lr']:.2e}  {row['seconds']:.0f}s"
+              f"{'  *best' if improved else ''}" + (f"  ({n_trunc} labels truncated)" if n_trunc else ""),
+              flush=True)
+        if improved:
+            save_best(best, model, processor, {"epoch": epoch, **scores, "base_checkpoint": cfg["base_checkpoint"]})
+            print_size(best)
+        save_last(last, model, opt, sched, scaler, epoch, cfg, best_cer, log)
+        print_size(last)
+        if stop_after and epoch >= stop_after and epoch < cfg["epochs"]:
+            print(f"stopped after epoch {epoch} (--stop-after); continue with --resume")
+            break
+    plot_curve(log, out / "training_curve.png")
+    return cfg, log
+
+
+# ---------------------------------------------------------------- test evaluation
+def training_extra(cfg, log, best_info, n_params):
+    best_row = min(log, key=lambda r: r["val_cer"])
+    return {"training": {"seed": cfg["seed"], "base_checkpoint": cfg["base_checkpoint"],
+                         "hyperparameters": {k: v for k, v in cfg.items() if k not in RUNTIME_KEYS},
+                         "train_split": "IAM-line train only", "selection": "best validation CER (raw)",
+                         "best_epoch": best_info["epoch"], "best_val_cer": best_row["val_cer"],
+                         "best_val_wer": best_row["val_wer"], "epochs_run": log[-1]["epoch"],
+                         "params": n_params, "per_epoch": log}}
+
+
+def save_test_results(rows, preds, timing, scores, extra, results_dir):
+    """results/<model>_<dataset>.json, a summary.csv row and the predictions CSV (UTF-8)."""
+    results_dir = Path(results_dir)
+    json_path = ev.save_results(scores, MODEL_NAME, DATASET, KIND, timing, results_dir, extra)
+    pred_path = results_dir / "predictions" / f"{MODEL_NAME}_{DATASET}.csv"
+    pred_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(pred_path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["image_file", "reference", "prediction"])
+        w.writerows((Path(p).name, ref, pred) for (p, ref), pred in zip(rows, preds))
+    return json_path, pred_path
+
+
+def evaluate_test(out, results_dir=None, labels_csv=None, image_dir=None, loader_fn=load_pretrained):
+    """Score <out>/best on the IAM test split: batch size 1, warm-up call first, model loading and
+    image loading excluded from timing (evaluation.time_predictions)."""
+    import transformers
+    out = Path(out)
+    ckpt = load_last(out / "last.pt")
+    cfg, log = ckpt["config"], ckpt["log"]
+    if cfg.get("limit"):
+        raise SystemExit("this run used --limit; refusing to report test numbers for it")
+    labels_csv, image_dir = labels_csv or cfg["labels_csv"], image_dir or cfg["image_dir"]
+    best_info = json.loads((out / "best" / "best_info.json").read_text(encoding="utf-8"))
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model, processor = loader_fn(str(out / "best"))
+    model.to(device).eval()
+    rows = read_split(labels_csv, "test")
+    images = [load_image(image_dir, p) for p, _ in rows]                 # loaded before timing
+
+    def predict(image):
+        pv = processor(images=image.convert("RGB"), return_tensors="pt").pixel_values
+        return generate_texts(model, processor, pv, device)[0]
+
+    preds, timing = ev.time_predictions(predict, images)
+    items = [{"ref": ref, "pred": pred, "id": p} for (p, ref), pred in zip(rows, preds)]
+    scores = ev.evaluate(items, vocab=ev.load_vocab())
+    timing.update({"checkpoint": f"{out / 'best'} (epoch {best_info['epoch']})",
+                   "base_checkpoint": cfg["base_checkpoint"], "decoding": GEN, "device": str(device),
+                   "precision_at_test": "fp32", "torch": torch.__version__,
+                   "transformers": transformers.__version__, "input": INPUT_DESC})
+    extra = training_extra(cfg, log, best_info, sum(p.numel() for p in model.parameters()))
+    results_dir = Path(results_dir or cfg["results_dir"])
+    json_path, pred_path = save_test_results(rows, preds, timing, scores, extra, results_dir)
+    curve = out / "training_curve.png"
+    if curve.exists():
+        shutil.copy(curve, results_dir / f"{MODEL_NAME}_training_curve.png")
+    print(f"TEST n={scores['n']}  CER raw {scores['cer_raw']:.4f}  WER raw {scores['wer_raw']:.4f}  "
+          f"CER norm {scores['cer_norm']:.4f}  WER norm {scores['wer_norm']:.4f}  "
+          f"median {timing['time_median_s']:.3f} s/line on {timing['hardware']}")
+    print("->", json_path, pred_path)
+    return scores, timing, json_path
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out", type=Path, default=None, help=f"checkpoint folder (default: {COLAB_OUT} in Colab, models/trocr_ft locally)")
+    ap.add_argument("--resume", action="store_true", help="continue from <out>/last.pt")
+    ap.add_argument("--eval-only", action="store_true", help="only score <out>/best on the test split")
+    ap.add_argument("--no-test", action="store_true", help="do not evaluate on test after training")
+    ap.add_argument("--stop-after", type=int, default=None, help="stop after this epoch (resume later)")
+    ap.add_argument("--limit", type=int, default=None, help="first N train / N validation lines (no test)")
+    ap.add_argument("--base", default=BASE_CKPT)
+    ap.add_argument("--epochs", type=int, default=4)
+    ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--grad-accum", type=int, default=2)
+    ap.add_argument("--lr", type=float, default=3e-5)
+    ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--warmup-ratio", type=float, default=0.05)
+    ap.add_argument("--clip", type=float, default=1.0)
+    ap.add_argument("--max-target-tokens", type=int, default=128)
+    ap.add_argument("--augment", action="store_true", help="light augmentation on train (off by default)")
+    ap.add_argument("--no-fp16", action="store_true")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--eval-batch-size", type=int, default=32, help="validation decoding batch size")
+    ap.add_argument("--num-workers", type=int, default=2)
+    ap.add_argument("--results-dir", type=Path, default=ev.RESULTS_DIR)
+    ap.add_argument("--labels-csv", type=Path, default=LABELS_CSV)
+    ap.add_argument("--image-dir", type=Path, default=IMAGE_DIR)
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    a = parse_args(argv)
+    cfg = build_config(a)
+    if a.eval_only:
+        return evaluate_test(cfg["out"], cfg["results_dir"], cfg["labels_csv"], cfg["image_dir"])
+    cfg, log = train(cfg, a.resume, stop_after=a.stop_after)
+    if cfg.get("limit") or a.no_test or log[-1]["epoch"] < cfg["epochs"]:
+        print("test split not evaluated (--limit, --no-test or training not finished)")
+        return None
+    return evaluate_test(cfg["out"], cfg["results_dir"], cfg["labels_csv"], cfg["image_dir"])
+
+
+if __name__ == "__main__":
+    main()

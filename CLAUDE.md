@@ -119,6 +119,8 @@ python src/tesseract_baseline.py --split test [--limit N]      # Tesseract (pret
 python src/training.py --limit 200 --epochs 2 --out models/crnn_smoke --num-workers 0   # CRNN smoke run (never touches test)
 python src/training.py --out <dir> --resume --no-test          # CRNN from scratch (Colab GPU; checkpoints on Drive)
 python src/training.py --out <dir> --eval-only                 # score best.pt on IAM test -> results/
+python src/trocr_finetune.py --out <dir> --resume --no-test    # TrOCR fine-tuned from trocr-base-stage1 (Colab GPU; Drive)
+python src/trocr_finetune.py --out <dir> --eval-only           # score <dir>/best on IAM test -> results/
 python src/merge_results.py <downloaded summary.csv>           # merge Colab results, key = model + dataset
 ```
 
