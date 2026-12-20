@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import numpy as np
@@ -272,6 +273,42 @@ class MetaPositionalEmbedding(Base):
         self.assertFalse(any(t.is_meta for t in [emb.weights, *model.buffers()]))
         torch.testing.assert_close(emb.weights, self.sinusoidal(real).weights, rtol=0, atol=0)
         torch.testing.assert_close(self.forward(model), reference)
+        # generation (validation / test decoding path), not only a forward pass
+        pv = torch.rand(2, 3, 32, 32, generator=torch.Generator().manual_seed(0))
+        real.eval()
+        model.eval()
+        cpu = torch.device("cpu")
+        expected = ft.generate_texts(real, self.processor, pv, cpu)
+        self.assertEqual(ft.generate_texts(model, self.processor, pv, cpu), expected)
+        self.assertEqual(len(expected), 2)
+
+    def test_real_weights_on_other_device_moved(self):
+        """No GPU here: Tensor.to is wrapped so a move to cuda:0 is recorded and returns the tensor
+        itself. The helper must call .to(target) on the real table (and any buffer) and keep dtype
+        and values."""
+        model, _ = self.loader_fn(None)
+        emb = self.sinusoidal(model)
+        table = emb.weights
+        values, dtype = table.clone(), table.dtype
+        buffers = {id(b) for b in emb.buffers(recurse=False)}
+        target = torch.device("cuda:0")
+        calls, original_to = [], torch.Tensor.to
+
+        def fake_to(self_t, *args, **kwargs):
+            dest = args[0] if args else kwargs.get("device")
+            if isinstance(dest, (torch.device, str)) and torch.device(dest).type == "cuda":
+                calls.append((id(self_t), torch.device(dest)))
+                return self_t
+            return original_to(self_t, *args, **kwargs)
+
+        with mock.patch.object(torch.Tensor, "to", fake_to):
+            self.assertEqual(ft.fix_meta_positional_embeddings(model, target), 1)
+        self.assertIn((id(table), target), calls)
+        self.assertEqual({i for i, _ in calls} - {id(table)}, buffers)        # 4.x _float_tensor too
+        self.assertTrue(all(d == target for _, d in calls))
+        self.assertEqual(emb.weights.dtype, dtype)
+        torch.testing.assert_close(emb.weights, values, rtol=0, atol=0)
+        self.assertEqual(ft.fix_meta_positional_embeddings(model, "cpu"), 0)  # already there: no-op
 
     def test_real_weights_left_untouched(self):
         model, _ = self.loader_fn(None)

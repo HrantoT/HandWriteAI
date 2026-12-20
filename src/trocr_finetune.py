@@ -105,36 +105,53 @@ def configure_model(model, tokenizer):
     return model
 
 
+def _on_device(t, device):
+    """True if tensor t is on device ('cuda' without an index matches any cuda:N)."""
+    device = torch.device(device)
+    return t.device.type == device.type and (device.index is None or t.device.index == device.index)
+
+
 def fix_meta_positional_embeddings(model, device=None):
-    """Rebuild TrOCRSinusoidalPositionalEmbedding tensors left on the meta device; returns how many
-    modules were repaired (0 when everything is already real, e.g. on older transformers).
+    """Put every TrOCRSinusoidalPositionalEmbedding's tensors on `device` (default: the device of the
+    model's parameters); returns how many modules were changed (0 when all are already there).
 
     Recent transformers (seen in 5.x on Colab) build the model on the meta device in from_pretrained.
-    The sinusoidal table `weights` is a plain tensor attribute made in __init__, not a parameter or a
-    checkpoint entry, so it stays on meta and model.to() never moves it; the first forward then fails
-    with "Cannot copy out of meta tensor". The table is deterministic, so it is rebuilt with the
-    module's own get_embedding() at the same size (same values as a normal init). Older versions also
-    register a `_float_tensor` buffer (value unused, only its device/dtype matter); a meta
-    one is replaced by a real tensor of the same shape."""
+    The sinusoidal table `weights` is a plain tensor attribute made in __init__, not a parameter, a
+    buffer or a checkpoint entry, so (a) it stays on meta after loading ("Cannot copy out of meta
+    tensor") and (b) model.to(device) never moves it, while forward() index_selects it with position
+    ids on the input's device ("Expected all tensors to be on the same device"). So:
+    - meta: rebuilt with the module's own get_embedding() at the same size (same values as a normal
+      init), on `device`;
+    - real but elsewhere: moved with .to(device), dtype and values unchanged (5.x forward does not
+      cast it; 4.x forward casts it to the `_float_tensor` buffer's dtype/device itself).
+    The 4.x `_float_tensor` buffer (value unused, only its device/dtype) is handled the same way.
+    Call it AFTER model.to(device)."""
     if device is None:
         real = [p for p in model.parameters() if not p.is_meta]
         device = real[0].device if real else torch.device("cpu")
-    fixed = 0
+    device = torch.device(device)
+    changed = 0
     for m in model.modules():
         if type(m).__name__ != "TrOCRSinusoidalPositionalEmbedding":
             continue
-        repaired = False
+        touched = False
         w = getattr(m, "weights", None)
-        if isinstance(w, torch.Tensor) and w.is_meta:
-            m.weights = m.get_embedding(w.shape[0], m.embedding_dim, m.padding_idx).to(device)
-            repaired = True
+        if isinstance(w, torch.Tensor):
+            if w.is_meta:
+                m.weights = m.get_embedding(w.shape[0], m.embedding_dim, m.padding_idx).to(device)
+                touched = True
+            elif not _on_device(w, device):
+                m.weights = w.to(device)
+                touched = True
         for name, buf in list(m.named_buffers(recurse=False)):
-            if buf is not None and buf.is_meta:
-                m.register_buffer(name, torch.zeros(buf.shape, dtype=buf.dtype, device=device),
-                                  persistent=name not in m._non_persistent_buffers_set)
-                repaired = True
-        fixed += repaired
-    return fixed
+            if buf is None or (not buf.is_meta and _on_device(buf, device)):
+                continue
+            new_buf = (torch.zeros(buf.shape, dtype=buf.dtype, device=device) if buf.is_meta
+                       else buf.to(device))
+            m.register_buffer(name, new_buf, persistent=name not in m._non_persistent_buffers_set)
+            touched = True
+        changed += touched
+    return changed
 
 
 def load_pretrained(ckpt):
@@ -142,9 +159,10 @@ def load_pretrained(ckpt):
     from transformers import TrOCRProcessor, VisionEncoderDecoderModel
     processor = TrOCRProcessor.from_pretrained(ckpt)
     model = VisionEncoderDecoderModel.from_pretrained(ckpt)
-    n = fix_meta_positional_embeddings(model)
-    if n:
-        print(f"rebuilt {n} sinusoidal positional embedding(s) left on the meta device by from_pretrained")
+    if any(t.is_meta for m in model.modules() if type(m).__name__ == "TrOCRSinusoidalPositionalEmbedding"
+           for t in [getattr(m, "weights", None), *m.buffers(recurse=False)] if isinstance(t, torch.Tensor)):
+        print("sinusoidal positional table left on the meta device by from_pretrained; rebuilt")
+    fix_meta_positional_embeddings(model)       # CPU here; callers move it again after model.to(device)
     return configure_model(model, processor.tokenizer), processor
 
 
