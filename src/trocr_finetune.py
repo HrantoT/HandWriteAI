@@ -60,6 +60,7 @@ COLAB_OUT = Path("/content/drive/MyDrive/HandWriteAI_checkpoints/trocr_ft")
 LOG_FIELDS = ["epoch", "train_loss", "val_cer", "val_wer", "val_cer_norm", "val_wer_norm", "lr",
               "seconds", "improved"]
 PROGRESS_EVERY = 50                     # optimizer steps between progress lines
+VAL_PROGRESS_EVERY = 100                # validation lines between progress lines
 SPLIT_KEYS = ("batch_size", "grad_accum")  # micro-batch / accum: may change on resume, product fixed
 RUNTIME_KEYS = ("out", "num_workers", "results_dir", "labels_csv", "image_dir", "eval_batch_size", "no_test")
 INPUT_DESC = "original line images, PIL grayscale -> RGB, TrOCR processor (384x384), no other preprocessing"
@@ -243,10 +244,17 @@ class Collate:
                 "n_truncated": n_trunc}
 
 
+def capped_workers(n):
+    """DataLoader workers, never more than the CPU count."""
+    return max(0, min(int(n), os.cpu_count() or 1))
+
+
 def make_loader(ds, processor, cfg, shuffle, epoch=0, batch_size=None):
+    """shuffle=False for validation: file order, no generator."""
     g = torch.Generator().manual_seed(cfg["seed"] + epoch)             # same order after a resume
     return torch.utils.data.DataLoader(ds, batch_size=batch_size or cfg["batch_size"], shuffle=shuffle,
-                                       generator=g if shuffle else None, num_workers=cfg["num_workers"],
+                                       generator=g if shuffle else None,
+                                       num_workers=capped_workers(cfg["num_workers"]),
                                        collate_fn=Collate(processor, cfg["max_target_tokens"]),
                                        pin_memory=torch.cuda.is_available())
 
@@ -332,18 +340,29 @@ def train_epoch(model, loader, opt, sched, scaler, device, cfg, amp=False, progr
     return float(np.mean(losses)), n_trunc
 
 
-@torch.inference_mode()
 def generate_texts(model, processor, pixel_values, device):
-    ids = model.generate(pixel_values.to(device), **GEN)
+    """Greedy decoding (GEN), no gradients, with the decoder key/value cache (use_cache does not
+    change the output, only the speed). Callers put the model in eval mode (not done here, so the
+    timed test loop does not pay for it)."""
+    with torch.no_grad():
+        ids = model.generate(pixel_values.to(device), use_cache=True, **GEN)
     return [t.strip() for t in processor.batch_decode(ids, skip_special_tokens=True)]
 
 
-def predict_loader(model, processor, loader, device):
-    """[(file, reference, prediction)], greedy decoding, fp32."""
+def predict_loader(model, processor, loader, device, label="validation", progress_every=VAL_PROGRESS_EVERY):
+    """[(file, reference, prediction)], greedy decoding, fp32. Prints the batch size and device first,
+    then a line every progress_every lines (0 = never)."""
     model.eval()
-    out = []
+    n, bs = len(loader.dataset), loader.batch_size
+    print(f"  {label}: {n} lines, batch size {bs}, device {device}, greedy max_new_tokens "
+          f"{GEN['max_new_tokens']}", flush=True)
+    out, t0, shown = [], time.time(), 0
     for b in loader:
         out += list(zip(b["files"], b["texts"], generate_texts(model, processor, b["pixel_values"], device)))
+        if progress_every and len(out) // progress_every > shown and len(out) < n:
+            shown = len(out) // progress_every
+            print(f"  {label} {len(out)}/{n} lines  {time.time() - t0:.0f}s elapsed  (batch size {bs})",
+                  flush=True)
     return out
 
 
@@ -470,7 +489,9 @@ def train(cfg, resume=False, loader_fn=load_pretrained, stop_after=None):
         train_ds.set_epoch(epoch)
         loss, n_trunc = train_epoch(model, make_loader(train_ds, processor, cfg, True, epoch), opt, sched,
                                     scaler, device, cfg, amp)
+        t_train = time.time() - t0
         scores = val_scores(predict_loader(model, processor, val_dl, device))
+        t_val = time.time() - t0 - t_train
         improved = scores["val_cer"] < best_cer
         best_cer = min(best_cer, scores["val_cer"])
         row = {"epoch": epoch, "train_loss": loss, **scores, "lr": opt.param_groups[0]["lr"],
@@ -481,6 +502,8 @@ def train(cfg, resume=False, loader_fn=load_pretrained, stop_after=None):
               f"WER {scores['val_wer']:.4f}  lr {row['lr']:.2e}  {row['seconds']:.0f}s"
               f"{'  *best' if improved else ''}" + (f"  ({n_trunc} labels truncated)" if n_trunc else ""),
               flush=True)
+        print(f"  epoch {epoch} timing: train {t_train:.0f}s, validation {t_val:.0f}s "
+              f"({len(val_ds) / max(t_val, 1e-9):.2f} lines/s)", flush=True)
         if improved:
             save_best(best, model, processor, {"epoch": epoch, **scores, "base_checkpoint": cfg["base_checkpoint"]})
             print_size(best)
@@ -581,7 +604,8 @@ def parse_args(argv=None):
     ap.add_argument("--augment", action="store_true", help="light augmentation on train (off by default)")
     ap.add_argument("--no-fp16", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--eval-batch-size", type=int, default=32, help="validation decoding batch size")
+    ap.add_argument("--val-batch-size", "--eval-batch-size", dest="eval_batch_size", type=int, default=32,
+                    help="validation decoding batch size (lower it if validation runs out of memory)")
     ap.add_argument("--num-workers", type=int, default=2)
     ap.add_argument("--results-dir", type=Path, default=ev.RESULTS_DIR)
     ap.add_argument("--labels-csv", type=Path, default=LABELS_CSV)

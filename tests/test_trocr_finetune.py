@@ -219,6 +219,59 @@ class Accumulation(Base):
             self.assertRegex(line, rf"^  step {i}/4  loss \d+\.\d{{4}}  \d+\.\d{{2}} s/step  ETA \d+m\d{{2}}s$")
 
 
+class ValidationDecode(Base):
+    def setUp(self):
+        super().setUp()
+        self.labels = make_data(self.tmp / "data", n=(0, 5, 0))
+
+    def test_flag_and_worker_cap(self):
+        self.assertEqual(ft.parse_args([]).eval_batch_size, 32)
+        self.assertEqual(ft.parse_args(["--val-batch-size", "16"]).eval_batch_size, 16)
+        self.assertEqual(ft.parse_args(["--eval-batch-size", "8"]).eval_batch_size, 8)   # old name
+        cpus = os.cpu_count() or 1
+        self.assertEqual(ft.capped_workers(10_000), cpus)
+        self.assertEqual(ft.capped_workers(0), 0)
+        ds = ft.LineDataset(ft.read_split(self.labels, "validation"), self.tmp / "data")
+        cfg = {"seed": 42, "num_workers": 10_000, "max_target_tokens": 128, "batch_size": 8}
+        dl = ft.make_loader(ds, self.processor, cfg, False, batch_size=16)
+        self.assertEqual(dl.num_workers, cpus)
+        self.assertEqual(dl.batch_size, 16)
+        self.assertIsInstance(dl.sampler, torch.utils.data.SequentialSampler)              # no shuffle
+
+    def test_progress_lines_eval_mode_and_order(self):
+        model, proc = self.loader_fn(None)
+        model.train()
+        rows = ft.read_split(self.labels, "validation")
+        ds = ft.LineDataset(rows, self.tmp / "data")
+        dl = ft.make_loader(ds, proc, {"seed": 42, "num_workers": 0, "max_target_tokens": 128, "batch_size": 8},
+                            False, batch_size=2)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            triples = ft.predict_loader(model, proc, dl, torch.device("cpu"), progress_every=2)
+        self.assertFalse(model.training)
+        self.assertEqual([t[0] for t in triples], [Path(p).name for p, _ in rows])
+        lines = out.getvalue().rstrip("\n").splitlines()
+        self.assertEqual(lines[0], "  validation: 5 lines, batch size 2, device cpu, greedy max_new_tokens 128")
+        self.assertEqual(len(lines), 3)                                # after 2 and 4 lines; not at 5/5
+        self.assertRegex(lines[1], r"^  validation 2/5 lines  \d+s elapsed  \(batch size 2\)$")
+        self.assertRegex(lines[2], r"^  validation 4/5 lines  \d+s elapsed  \(batch size 2\)$")
+
+    def test_generate_uses_cache_and_no_grad(self):
+        model, proc = self.loader_fn(None)
+        model.eval()
+        seen = {}
+        original = model.generate
+
+        def spy(*args, **kwargs):
+            seen["use_cache"] = kwargs.get("use_cache")
+            seen["grad"] = torch.is_grad_enabled()
+            return original(*args, **kwargs)
+
+        with mock.patch.object(model, "generate", spy):
+            ft.generate_texts(model, proc, torch.zeros(1, 3, 32, 32), torch.device("cpu"))
+        self.assertEqual(seen, {"use_cache": True, "grad": False})
+
+
 class TrainResumeEvaluate(Base):
     def setUp(self):
         super().setUp()
