@@ -56,7 +56,7 @@ HandWriteAI/                      <- repo root (the parent folder only holds set
     training.py                   empty (Part II)
     evaluation.py                 empty (Part II)
     prediction.py                 app recognisers (CRNNRecognizer, TrOCRRecognizer, TesseractRecognizer)
-    segmentation.py               app line segmentation (projection profile heuristic) + model inputs
+    segmentation.py               app line segmentation (paper crop, shadow flattening, colour/line filters, projection profile) + model inputs
     export.py                     .txt bytes and A4 PDF (reportlab)
   dataset/                        (git-ignored)
     iam/images/*.png              raw lines, named <split>_<index>.png

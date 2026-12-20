@@ -63,9 +63,18 @@ with st.sidebar:
     model_key, kind_note = MODELS[label]
     st.caption(kind_note)
     single_line = st.checkbox("Treat whole image as a single line", value=False)
+    ignore_colour = st.checkbox("Ignore light-coloured grid/ruling", value=True, disabled=single_line,
+                                help="Light-blue grid or ruling lines are not treated as ink; black and "
+                                     "dark-blue pen are kept.")
+    detect_paper = st.checkbox("Find the paper and crop away the table", value=True, disabled=single_line)
     deskew = st.checkbox("Deskew before splitting lines", value=False, disabled=single_line)
-    method = st.radio("Threshold", ["adaptive", "otsu"], horizontal=True, disabled=single_line,
-                      help="Adaptive copes better with shadows on phone photos; Otsu suits clean scans.")
+    method = st.radio("Threshold (after shadow removal)", ["otsu", "adaptive"], horizontal=True,
+                      disabled=single_line,
+                      help="Shadows and paper texture are flattened first; Otsu is the default.")
+    st.subheader("Manual crop")
+    st.caption("Keep only this part of the image (percent). Lines are found inside it.")
+    crop_x = st.slider("Left to right (%)", 0, 100, (0, 100))
+    crop_y = st.slider("Top to bottom (%)", 0, 100, (0, 100))
 
 uploaded = st.file_uploader("Image (jpg, jpeg, png)", type=["jpg", "jpeg", "png"])
 if uploaded is None:
@@ -77,6 +86,34 @@ if image is None:
     st.stop()
 st.image(image, caption="Uploaded image", width="stretch")
 
+crop = None if (crop_x, crop_y) == ((0, 100), (0, 100)) else \
+    (crop_x[0] / 100, crop_y[0] / 100, crop_x[1] / 100, crop_y[1] / 100)
+if crop and (crop_x[1] - crop_x[0] < 2 or crop_y[1] - crop_y[0] < 2):
+    st.error("The manual crop is empty; widen the sliders.")
+    st.stop()
+seg = sg.segment(image, method=method, deskew=deskew, single_line=single_line, crop=crop,
+                 detect_paper=detect_paper, ignore_light_colour=ignore_colour)
+with st.expander(f"Detected lines ({len(seg.boxes)}; {seg.note})", expanded=bool(sg.suspicious(seg))):
+    c1, c2 = st.columns(2)
+    c1.image(sg.draw_region(image, seg, crop), width="stretch",
+             caption="Region used: blue = manual crop, green = region searched"
+                     f"{' (paper found)' if seg.paper else ''}")
+    if seg.boxes:
+        c2.image(sg.draw_boxes(seg), width="stretch",
+                 caption=f"Line boxes{f', deskewed by {seg.angle:+.2f} deg' if seg.angle else ''}")
+    else:
+        c2.write("No lines found.")
+    if seg.ink is not None:
+        st.image((~seg.ink).astype("uint8") * 255, width="stretch", caption="Ink mask used for line splitting")
+warning = sg.suspicious(seg)
+if warning:
+    st.warning(warning)
+if not seg.boxes:
+    st.warning("No text was found (the image or the cropped region looks blank). Try another photo, "
+               "change the manual crop, or tick 'Treat whole image as a single line'.")
+    st.stop()
+
+# Model after segmentation, so the line boxes can be checked even if a model is unavailable.
 with st.spinner(f"Loading {label} ..."):
     model, problem, load_s = load_model(model_key)
 if problem:
@@ -86,20 +123,9 @@ if model_key == "crnn" and model.info.get("limit"):
     st.warning(f"This CRNN checkpoint comes from a --limit smoke run ({model.info['limit']} lines); "
                "expect poor text. Use the full training run's best.pt.")
 
-seg = sg.segment(image, method=method, deskew=deskew, single_line=single_line)
-with st.expander(f"Detected lines ({len(seg.boxes)}; {seg.note})"):
-    if seg.boxes:
-        st.image(sg.draw_boxes(seg), width="stretch",
-                 caption=f"Line boxes{f', deskewed by {seg.angle:+.2f} deg' if seg.angle else ''}")
-    else:
-        st.write("No lines found.")
-if not seg.boxes:
-    st.warning("No text was found in this image (it looks blank). Try another photo, or tick "
-               "'Treat whole image as a single line'.")
-    st.stop()
-
 # Results are kept in the session (in memory) so download clicks do not recompute them.
-key = (hashlib.sha256(uploaded.getvalue()).hexdigest(), model_key, single_line, deskew, method)
+key = (hashlib.sha256(uploaded.getvalue()).hexdigest(), model_key, single_line, deskew, method, crop,
+       detect_paper, ignore_colour)
 if st.session_state.get("result_key") != key:
     texts, bar = [], st.progress(0.0, text="Recognising lines ...")
     t0 = time.perf_counter()

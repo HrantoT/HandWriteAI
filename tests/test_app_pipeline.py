@@ -33,6 +33,127 @@ def page(n_lines, h=420, w=760, rows=None, noise=False, seed=0):
     return img, rows[:n_lines]
 
 
+def write_lines(img, rows, color, x=60):
+    words = ["the quick brown fox jumps", "over the lazy dog today"]
+    for i, y in enumerate(rows):
+        cv2.putText(img, words[i % 2], (x, y), cv2.FONT_HERSHEY_SCRIPT_SIMPLEX, 1.6, color, 3, cv2.LINE_AA)
+
+
+def textured_photo(seed=0, H=1400, W=1000):
+    """Like failing photo (a): white paper with texture, a soft hand shadow over the lower page, a darker
+    right side, a dark table edge along the top (25 px) and left (20 px), 2 lines near the top."""
+    rng = np.random.default_rng(seed)
+    paper = 226 + cv2.GaussianBlur(rng.normal(0, 22, (H, W)), (0, 0), 1.5)
+    yy, xx = np.mgrid[0:H, 0:W]
+    shade = 1 - 0.30 * np.clip((xx / W - 0.5) / 0.5, 0, 1)
+    blob = ((xx - 0.65 * W) / (0.45 * W)) ** 2 + ((yy - 0.8 * H) / (0.35 * H)) ** 2
+    shade *= 1 - 0.40 * (1 / (1 + np.exp((blob - 1) * 12)))
+    img = np.clip(paper * shade, 0, 255).astype(np.uint8)
+    img[:25, :] = 40
+    img[:, :20] = 40
+    rows = [190, 310]
+    write_lines(img, rows, 55)
+    return cv2.cvtColor(img, cv2.COLOR_GRAY2RGB), rows
+
+
+def grid_photo(seed=0, H=1200, W=900):
+    """Like failing photo (b): squared paper (light-blue grid) on a dark wood-grain table, 2 lines of
+    dark-blue pen near the top. Returns (RGB image, text baselines in image rows, paper box)."""
+    rng = np.random.default_rng(seed)
+    grain = 55 + 30 * np.sin(np.arange(H)[:, None] / 3.0 + rng.normal(0, 1.5, (H, 1))) + rng.normal(0, 18, (H, W))
+    grain = cv2.GaussianBlur(grain, (0, 0), 1.0)
+    img = np.clip(np.stack([grain * 1.1, grain, grain * 0.85], -1), 0, 255).astype(np.uint8)
+    px0, py0, px1, py1 = 70, 60, W - 60, H - 50
+    page = np.full((py1 - py0, px1 - px0, 3), (242, 241, 236), np.uint8)
+    for x in range(10, page.shape[1], 26):
+        cv2.line(page, (x, 0), (x, page.shape[0]), (165, 198, 236), 2)
+    for y in range(10, page.shape[0], 26):
+        cv2.line(page, (0, y), (page.shape[1], y), (165, 198, 236), 2)
+    img[py0:py1, px0:px1] = np.clip(page.astype(int) + rng.normal(0, 4, page.shape), 0, 255).astype(np.uint8)
+    rows = [py0 + 120, py0 + 230]
+    write_lines(img, rows, (35, 40, 95), x=px0 + 40)
+    return img, rows, (px0, py0, px1, py1)
+
+
+class PhotoSegmentation(unittest.TestCase):
+    """Synthetic versions of the two failing phone photos."""
+
+    def assert_two_lines(self, seg, rows, offset_y=0):
+        self.assertEqual(len(seg.boxes), 2, (seg.note, seg.bands))
+        self.assertLess(seg.boxes[0][1], seg.boxes[1][1])                    # reading order
+        for (_, y0, _, y1), base in zip(seg.boxes, rows):
+            self.assertLess(y0 + offset_y, base - 15)                         # box holds its line
+            self.assertGreater(y1 + offset_y, base)
+            self.assertLess(y1 - y0, 150)                                     # a line, not the page
+
+    def test_textured_white_page_two_lines(self):
+        img, rows = textured_photo()
+        seg = sg.segment(img)
+        self.assert_two_lines(seg, rows, seg.region[1])
+        self.assertIsNone(sg.suspicious(seg))
+
+    def test_textured_page_needs_background_normalisation(self):
+        img, _ = textured_photo()
+        self.assertNotEqual(len(sg.segment(img, normalize=False).boxes), 2)
+
+    def test_table_edge_removed_as_long_line_without_paper_crop(self):
+        img, rows = textured_photo()
+        self.assert_two_lines(sg.segment(img, detect_paper=False), rows)
+        self.assertEqual(len(sg.segment(img, detect_paper=False, remove_lines=False).boxes), 3)
+
+    def test_grid_paper_on_dark_table_two_lines(self):
+        img, rows, (px0, py0, px1, py1) = grid_photo()
+        seg = sg.segment(img)
+        self.assertTrue(seg.paper)
+        x0, y0, x1, y1 = seg.region
+        self.assertTrue(px0 <= x0 < px0 + 30 and py0 <= y0 < py0 + 30 and px1 - 30 < x1 <= px1
+                        and py1 - 30 < y1 <= py1, seg.region)                 # table cropped away
+        self.assert_two_lines(seg, rows, y0)
+
+    def test_grid_needs_colour_filter_and_paper_detection(self):
+        img, _, _ = grid_photo()
+        no_colour = sg.segment(img, ignore_light_colour=False)
+        self.assertNotEqual(len(no_colour.boxes), 2)
+        self.assertIsNotNone(sg.suspicious(no_colour))                         # one band over the page
+        self.assertNotEqual(len(sg.segment(img, detect_paper=False).boxes), 2)
+
+    def test_colour_filter_keeps_dark_blue_and_black_pen(self):
+        rgb = np.full((60, 300, 3), 242, np.uint8)
+        rgb[:, 20:30] = (165, 198, 236)                                       # light-blue grid
+        rgb[:, 100:110] = (35, 40, 95)                                         # dark-blue pen
+        rgb[:, 200:210] = (30, 30, 30)                                         # black pen
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        ink = sg.ink_mask(gray, rgb=rgb, remove_lines=False)
+        self.assertFalse(ink[:, 20:30].any())
+        self.assertTrue(ink[:, 100:110].all() and ink[:, 200:210].all())
+        light = sg.light_colour_mask(rgb, sg.normalise_background(gray))
+        self.assertTrue(light[:, 20:30].all())                                # grid: coloured, not dark
+        self.assertFalse(light[:, 100:110].any() or light[:, 200:210].any() or light[:, 150:190].any())
+
+    def test_manual_crop(self):
+        img, rows = textured_photo()
+        H, W = img.shape[:2]
+        seg = sg.segment(img, crop=(0.0, 0.0, 1.0, 0.4), detect_paper=False)
+        self.assertEqual(seg.region, (0, 0, W, round(0.4 * H)))
+        self.assert_two_lines(seg, rows)
+        bottom = sg.segment(img, crop=(0.1, 0.5, 0.9, 1.0))                    # blank, shadowed part
+        self.assertEqual((bottom.boxes, bottom.note), ([], "blank"))
+        self.assertEqual(bottom.region[:2], (round(0.1 * W), round(0.5 * H)))
+        self.assertEqual(sg.draw_region(img, seg, (0.0, 0.0, 1.0, 0.4)).size, (W, H))
+
+    def test_suspicious_warning_for_one_huge_box(self):
+        gray = np.full((1000, 600), 255, np.uint8)
+        huge = sg.Segmentation(gray, [(0, 0, 600, 1000)], note="single line", bands=[(50, 900)])
+        self.assertIn("manual crop", sg.suspicious(huge))
+        small = sg.Segmentation(gray, [(0, 0, 600, 1000)], note="single line", bands=[(400, 480)])
+        self.assertIsNone(sg.suspicious(small))                               # a real single line
+        forced = sg.Segmentation(gray, [(0, 0, 600, 1000)], note="whole image (forced)", bands=[(0, 1000)])
+        self.assertIsNone(sg.suspicious(forced))
+        two = sg.Segmentation(gray, [(0, 0, 600, 500), (0, 500, 600, 1000)], note="2 lines",
+                              bands=[(0, 480), (520, 1000)])
+        self.assertIsNone(sg.suspicious(two))
+
+
 class Segmentation(unittest.TestCase):
     def test_three_lines_in_reading_order(self):
         for method in ("adaptive", "otsu"):

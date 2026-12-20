@@ -81,8 +81,11 @@ streamlit run app.py          # from the repository root; opens http://localhost
   use (about 1.3 GB).
 - **Tesseract (pretrained):** needs the Tesseract binary on PATH, at `C:\Program Files\Tesseract-OCR\tesseract.exe`,
   or in `TESSERACT_CMD`.
-- Line splitting (`src/segmentation.py`) is a simple projection-profile heuristic; tick "Treat whole image as a single
-  line" for a photo of one line. Results on full pages were not evaluated; report scores come from IAM line images only.
+- Line splitting (`src/segmentation.py`) is a simple heuristic: find the paper and crop away the table, flatten shadows
+  (divide by a blurred copy), Otsu threshold, ignore light-coloured grid/ruling, remove long thin lines and specks, then
+  a horizontal projection profile. If the boxes look wrong (the app warns when one "line" covers most of the image),
+  use the manual crop sliders; tick "Treat whole image as a single line" for a photo of one line. It was checked on
+  synthetic images only; results on full pages were not evaluated; report scores come from IAM line images only.
 
 ## Run in Google Colab
 
