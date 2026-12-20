@@ -57,8 +57,13 @@ class Segmentation:
     ink: np.ndarray = None                 # final ink mask (same size as image), for display
 
     @property
-    def crops(self):
+    def raw_crops(self):
         return [self.image[y0:y1, x0:x1] for x0, y0, x1, y1 in self.boxes]
+
+    @property
+    def crops(self):
+        """Line crops for the recogniser: raw crops with edge bars and dark border columns removed."""
+        return [clean_line_crop(c) for c in self.raw_crops]
 
 
 def to_rgb(image):
@@ -314,6 +319,37 @@ def suspicious(seg, max_frac=SUSPICIOUS_BAND):
                 "the line splitting probably failed (shadows, grid, table edge?). Try a manual crop around "
                 "the writing in the sidebar.")
     return None
+
+
+def clean_line_crop(crop, min_height=0.75, max_aspect=0.25, dark_col=0.6, max_trim=0.25):
+    """Remove what a table / paper edge leaves at the side of a line crop, so it is not read as a letter:
+    1. connected dark components that touch the left or right edge and are tall (height >= min_height x
+       crop height) and thin (width <= max_aspect x their height) are painted with the paper colour;
+    2. remaining border columns that are mostly dark (> dark_col of their pixels) are trimmed off,
+       at most max_trim of the width per side.
+    Returns a new grayscale array (the input is not changed)."""
+    gray = to_gray(crop).copy()
+    H, W = gray.shape
+    if H < 4 or W < 4 or _is_flat(gray):
+        return gray
+    t, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    paper = int(np.percentile(gray, 90))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    bars = np.zeros(n, bool)
+    for i in range(1, n):
+        x, _, w, h, _ = stats[i]
+        touches = x == 0 or x + w == W
+        bars[i] = touches and h >= min_height * H and w <= max_aspect * h
+    if bars.any():
+        mask = cv2.dilate(bars[labels].astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        gray[mask] = paper
+    dark = (gray <= t).mean(axis=0)
+    x0, x1, limit = 0, W, max(1, int(max_trim * W))
+    while x0 < limit and dark[x0] > dark_col:
+        x0 += 1
+    while W - x1 < limit and dark[x1 - 1] > dark_col:
+        x1 -= 1
+    return gray[:, x0:x1]
 
 
 def draw_region(image, seg, crop=None):

@@ -8,6 +8,7 @@ and counted, so the PDF never shows empty boxes silently.
 import datetime as dt
 import io
 import os
+import re
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -21,6 +22,13 @@ FONT_CANDIDATES = [
 ASCII_FALLBACK = {"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-",
                   "\u2014": "-", "\u2015": "-", "\u2026": "...", "\u017f": "s", "\u00a0": " "}
 _FONT = None
+TIDY_RE = re.compile(r"[ \t]+(?=[.,;:!?])")
+
+
+def tidy_spacing(text):
+    """Display cleanup only (not part of any model): remove spaces / tabs before . , ; : ! ?
+    e.g. IAM-style 'world .' -> 'world.'. Line breaks are kept."""
+    return TIDY_RE.sub("", text or "")
 
 
 def text_bytes(text):

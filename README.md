@@ -86,6 +86,10 @@ streamlit run app.py          # from the repository root; opens http://localhost
   a horizontal projection profile. If the boxes look wrong (the app warns when one "line" covers most of the image),
   use the manual crop sliders; tick "Treat whole image as a single line" for a photo of one line. It was checked on
   synthetic images only; results on full pages were not evaluated; report scores come from IAM line images only.
+- Each line crop has tall thin bars touching its left/right edge (a table or paper edge) and dark border columns
+  removed before it goes to the model. "Tidy spacing before punctuation" (on by default) only changes the shown and
+  downloaded text (`word .` -> `word.`); the raw model output is shown in an expander. "Use another photo" clears the
+  upload without reloading the page.
 
 ## Run in Google Colab
 

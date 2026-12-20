@@ -238,6 +238,71 @@ class Segmentation(unittest.TestCase):
         self.assertEqual(draw.size, (img.shape[1], img.shape[0]))
 
 
+def line_crop(bar=None, bar_w=8, border=0):
+    """Synthetic line crop: 'Hello world .' on paper, optional dark bar touching an edge."""
+    img = np.full((80, 420), 238, np.uint8)
+    cv2.putText(img, "Hello world .", (40, 55), cv2.FONT_HERSHEY_SIMPLEX, 1.3, 35, 3, cv2.LINE_AA)
+    if bar == "left":
+        img[:, :bar_w] = 25
+    elif bar == "right":
+        img[:, -bar_w:] = 25
+    if border:
+        img[:, :border] = 20
+        img[:, -border:] = 20
+    return img
+
+
+class CropCleanup(unittest.TestCase):
+    def text_ink(self, img, x0=30, x1=400):
+        return int((img[:, x0:x1] < 128).sum())
+
+    def test_left_edge_bar_removed_text_kept(self):
+        clean_ref = line_crop()
+        out = sg.clean_line_crop(line_crop("left"))
+        self.assertEqual(out.shape, clean_ref.shape)                          # painted, nothing trimmed
+        self.assertEqual(int((out[:, :12] < 128).sum()), 0)                   # bar gone
+        self.assertEqual(self.text_ink(out), self.text_ink(clean_ref))        # text unchanged
+        np.testing.assert_array_equal(out[:, 14:], clean_ref[:, 14:])
+
+    def test_right_edge_bar_removed(self):
+        out = sg.clean_line_crop(line_crop("right"))
+        self.assertEqual(int((out[:, -12:] < 128).sum()), 0)
+        self.assertEqual(self.text_ink(out), self.text_ink(line_crop()))
+
+    def test_wide_dark_border_trimmed(self):
+        out = sg.clean_line_crop(line_crop(border=30))                       # too wide for a "bar"
+        self.assertLess(out.shape[1], 420)
+        self.assertLess((out[:, :3] < 128).mean(), 0.6)
+        self.assertLess((out[:, -3:] < 128).mean(), 0.6)
+        self.assertEqual(int((out < 128).sum()), self.text_ink(line_crop()))  # all text ink still there
+
+    def test_letters_and_short_marks_kept(self):
+        clean = line_crop()
+        np.testing.assert_array_equal(sg.clean_line_crop(clean), clean)      # nothing to remove
+        img = clean.copy()
+        img[30:50, :6] = 25                                                   # short mark at the edge
+        np.testing.assert_array_equal(sg.clean_line_crop(img), img)           # not tall enough: kept
+        blank = np.full((40, 100), 240, np.uint8)
+        np.testing.assert_array_equal(sg.clean_line_crop(blank), blank)
+
+    def test_segmentation_crops_are_cleaned(self):
+        img, _ = page(3)
+        img[:, :10] = 25                                                      # table edge down the side
+        seg = sg.segment(img, detect_paper=False, remove_lines=False, single_line=True)
+        self.assertTrue((seg.raw_crops[0][:, :5] < 128).all())
+        self.assertFalse((seg.crops[0][:, :12] < 128).any())
+
+
+class TidySpacing(unittest.TestCase):
+    def test_space_before_punctuation_removed(self):
+        self.assertEqual(export.tidy_spacing("Hello world . It is , as you say ; fine : yes ! no ?"),
+                         "Hello world. It is, as you say; fine: yes! no?")
+        self.assertEqual(export.tidy_spacing("a  .\nb\t,"), "a.\nb,")                # tabs, line breaks kept
+        self.assertEqual(export.tidy_spacing("don't stop - ( yes ) \" q \""), "don't stop - ( yes ) \" q \"")
+        self.assertEqual(export.tidy_spacing(""), "")
+        self.assertEqual(export.tidy_spacing(None), "")
+
+
 class Export(unittest.TestCase):
     def test_pdf_bytes(self):
         pdf, replaced = export.make_pdf("Hello world .\n\nA second line, “quoted” – with a dash.\n" + "word " * 400)

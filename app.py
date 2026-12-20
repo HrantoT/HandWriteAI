@@ -75,10 +75,23 @@ with st.sidebar:
     st.caption("Keep only this part of the image (percent). Lines are found inside it.")
     crop_x = st.slider("Left to right (%)", 0, 100, (0, 100))
     crop_y = st.slider("Top to bottom (%)", 0, 100, (0, 100))
+    st.subheader("Text display")
+    tidy = st.checkbox("Tidy spacing before punctuation", value=True,
+                       help="Removes the space before . , ; : ! ? (IAM writes 'word .').")
+    st.caption("Display cleanup only, not part of the model: it changes the shown and downloaded text; "
+               "the raw model output stays visible below the results.")
 
-uploaded = st.file_uploader("Image (jpg, jpeg, png)", type=["jpg", "jpeg", "png"])
+# The uploader's key changes when "Use another photo" is pressed, which empties it without a page reload.
+st.session_state.setdefault("upload_n", 0)
+uploaded = st.file_uploader("Image (jpg, jpeg, png)", type=["jpg", "jpeg", "png"],
+                            key=f"upload_{st.session_state.upload_n}")
 if uploaded is None:
     st.stop()
+if st.button("Use another photo", icon=":material/photo_library:",
+             help="Clear this photo and pick a new one (settings are kept)."):
+    st.session_state.upload_n += 1
+    st.session_state.pop("result_key", None)
+    st.rerun()
 
 image = read_upload(uploaded)
 if image is None:
@@ -136,7 +149,8 @@ if st.session_state.get("result_key") != key:
     elapsed = time.perf_counter() - t0
     bar.empty()
     st.session_state.update(result_key=key, texts=texts, elapsed=elapsed)
-texts, elapsed = st.session_state["texts"], st.session_state["elapsed"]
+raw_texts, elapsed = st.session_state["texts"], st.session_state["elapsed"]
+texts = [export.tidy_spacing(t) for t in raw_texts] if tidy else list(raw_texts)
 
 st.success(f"{len(texts)} line(s) in {elapsed:.2f} s on {str(model.device).upper()} "
            f"(model loading excluded; loading took {load_s:.1f} s once)")
@@ -145,6 +159,8 @@ for i, (t, crop) in enumerate(zip(texts, seg.crops), 1):
     c1, c2 = st.columns([1, 2])
     c1.image(crop, width="stretch", clamp=True)
     c2.markdown(f"**{i}.** {t if t else '*(nothing recognised)*'}")
+with st.expander("Raw model output (before any display cleanup)"):
+    st.code("\n".join(raw_texts) or "(empty)", language=None)
 
 joined = "\n".join(texts)
 st.subheader("Text")
