@@ -42,7 +42,7 @@ HandWriteAI/                      <- repo root (the parent folder only holds set
   CLAUDE.md
   README.md
   requirements.txt                Part I deps only (no torch/transformers/streamlit yet; tqdm is used but missing)
-  app.py                          Streamlit app (empty, Part II)
+  app.py                          Streamlit app (CRNN / pretrained TrOCR / Tesseract, .txt + PDF export)
   notebooks/
     HandWriteAI_Part1_Colab.ipynb Self-contained Part I notebook for Colab
   src/
@@ -55,7 +55,9 @@ HandWriteAI/                      <- repo root (the parent folder only holds set
     scrape_wikisource.py          Wikisource scans + volunteer transcriptions via MediaWiki API (TEST-ONLY, page-level labels)
     training.py                   empty (Part II)
     evaluation.py                 empty (Part II)
-    prediction.py                 empty (Part II)
+    prediction.py                 app recognisers (CRNNRecognizer, TrOCRRecognizer, TesseractRecognizer)
+    segmentation.py               app line segmentation (projection profile heuristic) + model inputs
+    export.py                     .txt bytes and A4 PDF (reportlab)
   dataset/                        (git-ignored)
     iam/images/*.png              raw lines, named <split>_<index>.png
     iam/labels.csv                raw labels (image_path, transcription, writer_id=NA, split)
@@ -107,7 +109,7 @@ python src/scrape_wikisource.py --find "handwritten" --contact <contact>        
 python src/scrape_wikisource.py --collect "Index:<title>" --max-pages 40 [--min-quality 3] --contact <contact>
 python src/scrape_wikisource.py --clean [--min-quality 3]                       # 3 = proofread, 4 = validated
 python src/scrape_wikisource.py --manifest      # freeze kept pages -> config/wikisource_test_manifest.csv (committed)
-streamlit run app.py                        # once app.py exists (Part II)
+streamlit run app.py                        # CRNN checkpoint: models/crnn/best.pt (or HANDWRITE_CRNN_CHECKPOINT)
 
 python -m pytest tests -q                   # 57 tests, no network, no writes to dataset/
 ```

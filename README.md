@@ -15,7 +15,7 @@ The goal is to turn a photograph of handwritten text into editable digital text.
 | I | Wikisource scraping (test-only, page-level labels) | Script written (`src/scrape_wikisource.py`, MediaWiki API); tested with mocked responses only; no data collected yet |
 | I | Smartphone test set | Not made yet |
 | II | Tesseract, CRNN + BiLSTM + CTC, TrOCR, fine-tuned TrOCR, evaluation | Not started |
-| II | Streamlit app | Not started |
+| II | Streamlit app | First version (`app.py`): CRNN, pretrained TrOCR, Tesseract; line splitting is a heuristic, not evaluated on full pages |
 
 ## Data
 
@@ -62,6 +62,27 @@ python src/scrape_wikisource.py --clean
 # Run tests (mocked, no network)
 python -m pytest tests -q
 ```
+
+## Run the app
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py          # from the repository root; opens http://localhost:8501
+```
+
+- Upload a jpg/png photo of handwritten English text, pick a model, get the text per line, an editable text box,
+  and `.txt` / PDF downloads. Uploads stay in memory (not written to disk); the app listens on localhost only
+  (`.streamlit/config.toml`).
+- **CRNN (trained from scratch):** put the checkpoint written by `src/training.py` at `models/crnn/best.pt`
+  (from Colab: `MyDrive/HandWriteAI_checkpoints/crnn/best.pt`), or set `HANDWRITE_CRNN_CHECKPOINT` to its path.
+  It also needs `dataset/processed/vocab.json` (`python src/data_cleaning.py --clean`). `models/` is git-ignored:
+  never commit checkpoints.
+- **TrOCR base handwritten (pretrained):** `microsoft/trocr-base-handwritten` is downloaded by `transformers` on first
+  use (about 1.3 GB).
+- **Tesseract (pretrained):** needs the Tesseract binary on PATH, at `C:\Program Files\Tesseract-OCR\tesseract.exe`,
+  or in `TESSERACT_CMD`.
+- Line splitting (`src/segmentation.py`) is a simple projection-profile heuristic; tick "Treat whole image as a single
+  line" for a photo of one line. Results on full pages were not evaluated; report scores come from IAM line images only.
 
 ## Run in Google Colab
 

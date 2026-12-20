@@ -1,0 +1,7 @@
+[browser]
+gatherUsageStats = false
+
+[server]
+# only this computer can open the app (uploads stay local); remove to share on your network
+address = "localhost"
+maxUploadSize = 25
