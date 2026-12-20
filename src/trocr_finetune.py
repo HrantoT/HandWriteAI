@@ -17,20 +17,33 @@ Kind: FINE-TUNED by us, starting from the pre-trained-only checkpoint microsoft/
     python src/trocr_finetune.py --out DIR --eval-only        # score best/ on the IAM test split
 
 --limit N uses the first N train and N validation lines (smoke runs) and never touches test.
-"""
-import argparse
-import csv
-import json
-import math
-import random
-import shutil
-import sys
-import time
-from pathlib import Path
 
-import numpy as np
-import torch
-from PIL import Image, ImageEnhance
+Memory: --micro-batch 8 --accum 2 (default) and --micro-batch 4 --accum 4 both give an effective
+batch of 16 and the same optimizer steps per epoch; 4 x 4 needs less GPU memory (use it if the T4
+runs out). The micro-batch / accum split may be changed on --resume if the product stays the same.
+Each micro-batch loss is the mean over its real tokens and is divided by accum, so the two splits
+give the same update whenever the micro-batches hold equally many label tokens; with unequal label
+lengths the token weighting differs slightly (each micro-batch mean counts equally).
+"""
+import os
+
+# Before torch is imported: fewer fragmentation OOMs on the T4. A value set by the user is kept.
+if "PYTORCH_CUDA_ALLOC_CONF" not in os.environ and "PYTORCH_ALLOC_CONF" not in os.environ:
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+import argparse  # noqa: E402
+import csv  # noqa: E402
+import json  # noqa: E402
+import math  # noqa: E402
+import random  # noqa: E402
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import time  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from PIL import Image, ImageEnhance  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -46,6 +59,8 @@ IMAGE_DIR = ROOT / "dataset" / "iam"
 COLAB_OUT = Path("/content/drive/MyDrive/HandWriteAI_checkpoints/trocr_ft")
 LOG_FIELDS = ["epoch", "train_loss", "val_cer", "val_wer", "val_cer_norm", "val_wer_norm", "lr",
               "seconds", "improved"]
+PROGRESS_EVERY = 50                     # optimizer steps between progress lines
+SPLIT_KEYS = ("batch_size", "grad_accum")  # micro-batch / accum: may change on resume, product fixed
 RUNTIME_KEYS = ("out", "num_workers", "results_dir", "labels_csv", "image_dir", "eval_batch_size", "no_test")
 INPUT_DESC = "original line images, PIL grayscale -> RGB, TrOCR processor (384x384), no other preprocessing"
 
@@ -60,7 +75,8 @@ def default_out():
 
 def build_config(a):
     return {"base_checkpoint": a.base, "seed": a.seed, "epochs": a.epochs, "batch_size": a.batch_size,
-            "grad_accum": a.grad_accum, "lr": a.lr, "weight_decay": a.weight_decay,
+            "grad_accum": a.grad_accum, "effective_batch": a.batch_size * a.grad_accum,
+            "lr": a.lr, "weight_decay": a.weight_decay,
             "warmup_ratio": a.warmup_ratio, "scheduler": "linear warm-up then linear decay",
             "optimizer": "AdamW (torch), all weights", "clip": a.clip, "fp16": not a.no_fp16,
             "max_target_tokens": a.max_target_tokens, "augment": a.augment, "limit": a.limit,
@@ -275,22 +291,44 @@ def optimizer_step(model, opt, sched, scaler, clip):
     opt.zero_grad(set_to_none=True)
 
 
-def train_epoch(model, loader, opt, sched, scaler, device, cfg, amp=False):
-    """One epoch with gradient accumulation; returns (mean micro-batch loss, labels truncated)."""
+def progress_line(step, total, window_losses, sec_per_step, elapsed):
+    """'  step 50/405  loss 1.2345  0.61 s/step  ETA 3m45s' (ETA from the epoch's mean step time)."""
+    eta = (total - step) * elapsed / step if step else float("nan")
+    return (f"  step {step}/{total}  loss {np.mean(window_losses):.4f}  {sec_per_step:.2f} s/step  "
+            f"ETA {int(eta // 60)}m{int(eta % 60):02d}s")
+
+
+def train_epoch(model, loader, opt, sched, scaler, device, cfg, amp=False, progress_every=PROGRESS_EVERY):
+    """One epoch with gradient accumulation; returns (mean micro-batch loss, labels truncated).
+    Prints a progress line every progress_every optimizer steps (0 = never)."""
     model.train()
     accum, losses, n_trunc, pending = cfg["grad_accum"], [], 0, 0
+    total = steps_per_epoch(len(loader), accum)
+    step, t0, t_last, window = 0, time.time(), time.time(), []
     opt.zero_grad(set_to_none=True)
+
+    def stepped():
+        nonlocal step, t_last, window
+        step += 1
+        if progress_every and step % progress_every == 0 and step < total:
+            now = time.time()
+            print(progress_line(step, total, window, (now - t_last) / progress_every, now - t0), flush=True)
+            t_last, window = now, []
+
     for batch in loader:
         loss = loss_on_batch(model, batch, device, amp)
         scaler.scale(loss / accum).backward()
         losses.append(float(loss.detach()))
+        window.append(losses[-1])
         n_trunc += batch["n_truncated"]
         pending += 1
         if pending == accum:
             optimizer_step(model, opt, sched, scaler, cfg["clip"])
             pending = 0
+            stepped()
     if pending:                                       # last, smaller accumulation group
         optimizer_step(model, opt, sched, scaler, cfg["clip"])
+        stepped()
     return float(np.mean(losses)), n_trunc
 
 
@@ -387,7 +425,13 @@ def train(cfg, resume=False, loader_fn=load_pretrained, stop_after=None):
     ckpt = None
     if resume and last.exists():
         ckpt = load_last(last)
-        cfg = {**ckpt["config"], **{k: cfg[k] for k in RUNTIME_KEYS}}   # run settings kept, new paths
+        old = ckpt["config"]
+        if cfg["batch_size"] * cfg["grad_accum"] != old["batch_size"] * old["grad_accum"]:
+            raise SystemExit(f"effective batch on resume must stay {old['batch_size'] * old['grad_accum']} "
+                             f"(was {old['batch_size']} x {old['grad_accum']}, asked "
+                             f"{cfg['batch_size']} x {cfg['grad_accum']})")
+        cfg = {**old, **{k: cfg[k] for k in RUNTIME_KEYS + SPLIT_KEYS}}   # run settings kept, new paths
+        cfg["effective_batch"] = cfg["batch_size"] * cfg["grad_accum"]
         print(f"resumed from {last} (epoch {ckpt['epoch']})")
         if ckpt["epoch"] >= cfg["epochs"]:
             print("training already finished; nothing to do")
@@ -525,8 +569,10 @@ def parse_args(argv=None):
     ap.add_argument("--limit", type=int, default=None, help="first N train / N validation lines (no test)")
     ap.add_argument("--base", default=BASE_CKPT)
     ap.add_argument("--epochs", type=int, default=4)
-    ap.add_argument("--batch-size", type=int, default=8)
-    ap.add_argument("--grad-accum", type=int, default=2)
+    ap.add_argument("--micro-batch", "--batch-size", dest="batch_size", type=int, default=8,
+                    help="lines per forward/backward pass (4 with --accum 4 uses less memory)")
+    ap.add_argument("--accum", "--grad-accum", dest="grad_accum", type=int, default=2,
+                    help="micro-batches per optimizer step; effective batch = micro-batch x accum")
     ap.add_argument("--lr", type=float, default=3e-5)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--warmup-ratio", type=float, default=0.05)
@@ -546,6 +592,8 @@ def parse_args(argv=None):
 def main(argv=None):
     a = parse_args(argv)
     cfg = build_config(a)
+    print(f"micro-batch {a.batch_size} x accum {a.grad_accum} = effective batch {a.batch_size * a.grad_accum}; "
+          f"PYTORCH_CUDA_ALLOC_CONF={os.environ.get('PYTORCH_CUDA_ALLOC_CONF', '')}")
     if a.eval_only:
         return evaluate_test(cfg["out"], cfg["results_dir"], cfg["labels_csv"], cfg["image_dir"])
     cfg, log = train(cfg, a.resume, stop_after=a.stop_after)

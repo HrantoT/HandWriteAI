@@ -1,7 +1,11 @@
 """Tests for src/trocr_finetune.py: CPU only, no network, no model download, temp folders only.
 A tiny randomly initialised VisionEncoderDecoder (ViT + TrOCR decoder) and a tiny character-level
 byte-BPE tokenizer stand in for microsoft/trocr-base-stage1."""
+import contextlib
 import csv
+import io
+import os
+import re
 import json
 import sys
 import tempfile
@@ -32,11 +36,12 @@ def tiny_processor(folder):
     return TrOCRProcessor(image_processor=ViTImageProcessor(size={"height": 32, "width": 32}), tokenizer=tok)
 
 
-def tiny_model(vocab_size):
+def tiny_model(vocab_size, dropout=0.1):
     enc = ViTConfig(image_size=32, patch_size=16, num_channels=3, hidden_size=32, num_hidden_layers=1,
                     num_attention_heads=2, intermediate_size=64)
     dec = TrOCRConfig(vocab_size=vocab_size, d_model=32, decoder_layers=1, decoder_attention_heads=2,
                       decoder_ffn_dim=64, max_position_embeddings=160, use_learned_position_embeddings=False,
+                      dropout=dropout, attention_dropout=dropout, activation_dropout=dropout,
                       pad_token_id=1, bos_token_id=0,
                       eos_token_id=2)
     return VisionEncoderDecoderModel(VisionEncoderDecoderConfig.from_encoder_decoder_configs(enc, dec))
@@ -155,6 +160,65 @@ class ModelStep(Base):
         self.assertEqual(opt.param_groups[0]["weight_decay"], 0.01)
 
 
+class MicroBatchFlags(unittest.TestCase):
+    def test_defaults_and_flags(self):
+        cfg = ft.build_config(ft.parse_args([]))
+        self.assertEqual((cfg["batch_size"], cfg["grad_accum"], cfg["effective_batch"]), (8, 2, 16))
+        cfg = ft.build_config(ft.parse_args(["--micro-batch", "4", "--accum", "4"]))
+        self.assertEqual((cfg["batch_size"], cfg["grad_accum"], cfg["effective_batch"]), (4, 4, 16))
+        a = ft.parse_args(["--batch-size", "2", "--grad-accum", "8"])        # old names still work
+        self.assertEqual((a.batch_size, a.grad_accum), (2, 8))
+
+    def test_allocator_setting(self):
+        self.assertTrue(os.environ.get("PYTORCH_CUDA_ALLOC_CONF") or os.environ.get("PYTORCH_ALLOC_CONF"))
+
+    def test_progress_line_format(self):
+        line = ft.progress_line(50, 405, [1.0, 2.0], 0.61, 30.5)
+        self.assertEqual(line, "  step 50/405  loss 1.5000  0.61 s/step  ETA 3m36s")   # 355 * 0.61 s
+
+
+class Accumulation(Base):
+    """Same 16 lines, same order: 8 x 2 and 4 x 4 give the same update (equal label lengths)."""
+
+    def batches(self, micro):
+        rng = np.random.default_rng(1)
+        imgs = [Image.fromarray(rng.integers(0, 256, (20, 50), dtype=np.uint8), "L") for _ in range(16)]
+        letters = "abcdefghijklmnopqrstuvwxyz"
+        texts = ["".join(rng.choice(list(letters), 3)) for _ in range(16)]       # 5 tokens each
+        items = list(zip(imgs, texts, [f"f{i}.png" for i in range(16)]))
+        col = ft.Collate(self.processor, 128)
+        return [col(items[i:i + micro]) for i in range(0, 16, micro)]
+
+    def run_split(self, micro, accum, progress_every=0):
+        torch.manual_seed(0)
+        model = ft.configure_model(tiny_model(self.vocab_size, dropout=0.0), self.processor.tokenizer)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)      # update = -lr * clipped gradient
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.0)
+        scaler = torch.amp.GradScaler("cpu", enabled=False)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            loss, _ = ft.train_epoch(model, self.batches(micro), opt, sched, scaler, torch.device("cpu"),
+                                     {"grad_accum": accum, "clip": 1.0}, progress_every=progress_every)
+        return model, loss, out.getvalue()
+
+    def test_4x4_equals_8x2(self):
+        a, loss_a, _ = self.run_split(8, 2)
+        b, loss_b, _ = self.run_split(4, 4)
+        torch.manual_seed(0)
+        init = tiny_model(self.vocab_size, dropout=0.0)
+        self.assertFalse(all(torch.equal(p, q) for p, q in zip(a.parameters(), init.parameters())))
+        for (name, p), q in zip(a.named_parameters(), b.parameters()):
+            torch.testing.assert_close(p, q, rtol=1e-5, atol=1e-6, msg=name)
+        self.assertAlmostEqual(loss_a, loss_b, places=5)
+
+    def test_progress_lines_every_n_steps(self):
+        _, _, printed = self.run_split(2, 2, progress_every=1)     # 8 micro-batches -> 4 steps
+        lines = printed.rstrip("\n").splitlines()
+        self.assertEqual(len(lines), 3)                           # steps 1-3; the epoch line covers 4
+        for i, line in enumerate(lines, 1):
+            self.assertRegex(line, rf"^  step {i}/4  loss \d+\.\d{{4}}  \d+\.\d{{2}} s/step  ETA \d+m\d{{2}}s$")
+
+
 class TrainResumeEvaluate(Base):
     def setUp(self):
         super().setUp()
@@ -212,6 +276,17 @@ class TrainResumeEvaluate(Base):
             preds = list(csv.reader(f))
         self.assertEqual(preds[0], ["image_file", "reference", "prediction"])
         self.assertEqual(len(preds), 4)
+
+    def test_resume_split_change_needs_same_effective_batch(self):
+        out = self.tmp / "split_change"
+        ft.train(make_cfg(self.tmp, out, batch_size=2, grad_accum=2, effective_batch=4),
+                 loader_fn=self.loader_fn, stop_after=1)
+        with self.assertRaises(SystemExit):                       # 2 x 1 = 2 != 4
+            ft.train(make_cfg(self.tmp, out, batch_size=2, grad_accum=1), resume=True, loader_fn=self.loader_fn)
+        cfg, log = ft.train(make_cfg(self.tmp, out, batch_size=1, grad_accum=4), resume=True,
+                            loader_fn=self.loader_fn)
+        self.assertEqual((cfg["batch_size"], cfg["grad_accum"], cfg["effective_batch"]), (1, 4, 4))
+        self.assertEqual([r["epoch"] for r in log], [1, 2])
 
     def test_limit_run_refuses_test(self):
         out = self.tmp / "smoke"
