@@ -67,8 +67,8 @@ class CRNNRecognizer:
                      "best_val_cer": ckpt.get("best_cer"), "limit": cfg.get("limit")}
 
     @torch.inference_mode()
-    def predict(self, crop):
-        x = sg.crnn_input(crop)
+    def predict(self, crop, enhance=False):
+        x = sg.crnn_input(crop, enhance=enhance)
         min_w = 4 * self.model.downsample                  # at least a few CTC time steps
         if x.shape[1] < min_w:
             x = np.pad(x, ((0, 0), (0, min_w - x.shape[1])), constant_values=1.0)   # white
@@ -100,9 +100,10 @@ class TrOCRRecognizer:
         self.info = {"checkpoint": checkpoint, "decoding": TROCR_GEN}
 
     @torch.inference_mode()
-    def predict(self, crop):
+    def predict(self, crop, num_beams=1):
+        """num_beams=1 is the greedy decoding of the IAM test run; >1 is an app-only option."""
         pv = self.processor(images=sg.trocr_input(crop), return_tensors="pt").pixel_values.to(self.device)
-        ids = self.model.generate(pv, use_cache=True, **TROCR_GEN)
+        ids = self.model.generate(pv, use_cache=True, **{**TROCR_GEN, "num_beams": int(num_beams)})
         return self.processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
 
 

@@ -21,10 +21,10 @@ import prediction as pr  # noqa: E402
 import segmentation as sg  # noqa: E402
 
 MODELS = {
+    "TrOCR base handwritten (pretrained)":
+        ("trocr", "Pretrained: Microsoft's released checkpoint (already fine-tuned on IAM by Microsoft), "
+                  "used as-is, not trained by us. Downloaded on first use (about 1.3 GB)."),
     "CRNN (trained from scratch)": ("crnn", "Trained from scratch by us on IAM-line (no pretrained weights)."),
-    "TrOCR base handwritten (pretrained, already fine-tuned on IAM by Microsoft)":
-        ("trocr", "Pretrained: Microsoft's released checkpoint, used as-is (not trained by us). "
-                  "Downloaded on first use (about 1.3 GB)."),
     "Tesseract (pretrained)": ("tesseract", "Pretrained, off-the-shelf OCR engine (not trained by us)."),
 }
 
@@ -62,6 +62,13 @@ with st.sidebar:
     label = st.selectbox("Model", list(MODELS))
     model_key, kind_note = MODELS[label]
     st.caption(kind_note)
+    beam = model_key == "trocr" and st.checkbox(
+        "Beam search (slower)", value=False,
+        help="App only: 4 beams instead of greedy decoding. The reported IAM scores use greedy decoding.")
+    enhance = model_key == "crnn" and st.checkbox(
+        "Enhance contrast / thin thick strokes", value=False,
+        help="App only: stretches the contrast of each line and, if the strokes are much thicker than IAM "
+             "handwriting, thins them slightly. Not used for the reported scores.")
     single_line = st.checkbox("Treat whole image as a single line", value=False)
     ignore_colour = st.checkbox("Ignore light-coloured grid/ruling", value=True, disabled=single_line,
                                 help="Light-blue grid or ruling lines are not treated as ink; black and "
@@ -137,14 +144,15 @@ if model_key == "crnn" and model.info.get("limit"):
                "expect poor text. Use the full training run's best.pt.")
 
 # Results are kept in the session (in memory) so download clicks do not recompute them.
+options = {"trocr": {"num_beams": 4 if beam else 1}, "crnn": {"enhance": bool(enhance)}}.get(model_key, {})
 key = (hashlib.sha256(uploaded.getvalue()).hexdigest(), model_key, single_line, deskew, method, crop,
-       detect_paper, ignore_colour)
+       detect_paper, ignore_colour, tuple(sorted(options.items())))
 if st.session_state.get("result_key") != key:
     texts, bar = [], st.progress(0.0, text="Recognising lines ...")
     t0 = time.perf_counter()
     with st.spinner("Recognising ..."):
-        for i, crop in enumerate(seg.crops, 1):
-            texts.append(model.predict(crop))
+        for i, line_img in enumerate(seg.crops, 1):
+            texts.append(model.predict(line_img, **options))
             bar.progress(i / len(seg.boxes), text=f"Line {i} of {len(seg.boxes)}")
     elapsed = time.perf_counter() - t0
     bar.empty()
@@ -154,10 +162,13 @@ texts = [export.tidy_spacing(t) for t in raw_texts] if tidy else list(raw_texts)
 
 st.success(f"{len(texts)} line(s) in {elapsed:.2f} s on {str(model.device).upper()} "
            f"(model loading excluded; loading took {load_s:.1f} s once)")
+st.caption("Options on: " + ", ".join(export.options_on(
+    beam=beam, enhance=enhance, tidy=tidy, single_line=single_line, ignore_colour=ignore_colour,
+    detect_paper=detect_paper, deskew=deskew, method=method, crop=crop)))
 st.subheader("Lines")
-for i, (t, crop) in enumerate(zip(texts, seg.crops), 1):
+for i, (t, line_img) in enumerate(zip(texts, seg.crops), 1):
     c1, c2 = st.columns([1, 2])
-    c1.image(crop, width="stretch", clamp=True)
+    c1.image(line_img, width="stretch", clamp=True)
     c2.markdown(f"**{i}.** {t if t else '*(nothing recognised)*'}")
 with st.expander("Raw model output (before any display cleanup)"):
     st.code("\n".join(raw_texts) or "(empty)", language=None)

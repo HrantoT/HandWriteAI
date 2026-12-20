@@ -31,6 +31,20 @@ def tidy_spacing(text):
     return TIDY_RE.sub("", text or "")
 
 
+def options_on(*, beam=False, enhance=False, tidy=False, single_line=False, ignore_colour=False,
+               detect_paper=False, deskew=False, method="otsu", crop=None):
+    """Names of the options that are on, for the results caption."""
+    on = [name for flag, name in [
+        (beam, "beam search (4 beams)"), (enhance, "enhance contrast / thin thick strokes"),
+        (tidy, "tidy spacing before punctuation (display only)"), (single_line, "whole image as one line"),
+        (ignore_colour and not single_line, "ignore light-coloured grid/ruling"),
+        (detect_paper and not single_line, "find the paper"), (deskew and not single_line, "deskew"),
+        (crop is not None, "manual crop")] if flag]
+    if not single_line:
+        on.append(f"{method} threshold")
+    return on or ["none"]
+
+
 def text_bytes(text):
     return (text if text.endswith("\n") or not text else text + "\n").encode("utf-8")
 

@@ -303,6 +303,94 @@ class TidySpacing(unittest.TestCase):
         self.assertEqual(export.tidy_spacing(None), "")
 
 
+def stroke_line(k=0, faded=True):
+    """Synthetic line: thin text, thickened with a k x k min filter (OpenCV 5 putText ignores thickness),
+    optionally faded to low contrast (ink ~156, paper ~234)."""
+    img = np.full((90, 700), 235, np.uint8)
+    cv2.putText(img, "minimum hello", (20, 65), cv2.FONT_HERSHEY_SIMPLEX, 1.8, 40, 2, cv2.LINE_AA)
+    if k:
+        img = cv2.erode(img, np.ones((k, k), np.uint8))
+    return (img * 0.4 + 140).astype(np.uint8) if faded else img
+
+
+class EnhanceLine(unittest.TestCase):
+    def line(self, k):
+        import preprocessing as pp
+        return pp.preprocess_line(stroke_line(k), denoise_strength=None)
+
+    def test_contrast_stretched_normal_strokes_not_thinned(self):
+        line = self.line(0)
+        self.assertGreater(line.min(), 120)                                   # faded input
+        out, info = sg.enhance_line(line)
+        self.assertEqual((out.min(), out.max()), (0, 255))                    # full range after stretch
+        self.assertEqual(info["thinning_steps"], 0)
+        self.assertLess(info["stroke_px"], sg.THICK_STROKE_PX)
+        self.assertEqual(out.shape, line.shape)
+
+    def test_thick_strokes_thinned_towards_iam(self):
+        line = self.line(5)
+        before = sg.stroke_width(line)
+        self.assertGreater(before, sg.THICK_STROKE_PX)
+        out, info = sg.enhance_line(line)
+        self.assertGreater(info["thinning_steps"], 0)
+        after = sg.stroke_width(out)
+        self.assertLess(after, sg.THICK_STROKE_PX)
+        self.assertLess(abs(after - sg.IAM_STROKE_PX), abs(before - sg.IAM_STROKE_PX))
+        self.assertGreater(int((out < 128).sum()), 500)                       # text still there
+
+    def test_blank_and_flat_lines_unchanged(self):
+        blank = np.full((64, 200), 240, np.uint8)
+        out, info = sg.enhance_line(blank)
+        np.testing.assert_array_equal(out, blank)
+        self.assertEqual(info, {"stroke_px": 0.0, "thinning_steps": 0})
+
+    def test_crnn_input_off_by_default(self):
+        crop = stroke_line(5)
+        import preprocessing as pp
+        np.testing.assert_array_equal(sg.crnn_input(crop),
+                                      pp.normalize(pp.preprocess_line(crop, denoise_strength=None)))
+        self.assertFalse(np.array_equal(sg.crnn_input(crop), sg.crnn_input(crop, enhance=True)))
+
+
+class AppOptions(unittest.TestCase):
+    def test_options_caption(self):
+        self.assertEqual(export.options_on(), ["otsu threshold"])
+        on = export.options_on(beam=True, tidy=True, ignore_colour=True, detect_paper=True,
+                               method="adaptive", crop=(0, 0, 0.5, 1))
+        self.assertEqual(on, ["beam search (4 beams)", "tidy spacing before punctuation (display only)",
+                              "ignore light-coloured grid/ruling", "find the paper", "manual crop",
+                              "adaptive threshold"])
+        self.assertEqual(export.options_on(single_line=True, ignore_colour=True, deskew=True),
+                         ["whole image as one line"])                          # page options do not apply
+        self.assertIn("enhance contrast / thin thick strokes", export.options_on(enhance=True))
+
+    def test_trocr_is_default_model(self):
+        import ast
+        tree = ast.parse((Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8"))
+        models = next(n.value for n in tree.body if isinstance(n, ast.Assign)
+                      and getattr(n.targets[0], "id", "") == "MODELS")
+        first_label, first_value = models.keys[0].value, models.values[0].elts[0].value
+        self.assertEqual(first_label, "TrOCR base handwritten (pretrained)")
+        self.assertEqual(first_value, "trocr")
+
+    def test_trocr_beam_search_app_only(self):
+        rec = pr.TrOCRRecognizer.__new__(pr.TrOCRRecognizer)
+        rec.device = torch.device("cpu")
+        rec.processor = mock.Mock()
+        rec.processor.return_value.pixel_values = torch.zeros(1, 3, 8, 8)
+        rec.processor.batch_decode.return_value = [" hi "]
+        rec.model = mock.Mock()
+        rec.model.generate.return_value = torch.zeros(1, 2, dtype=torch.long)
+        img = np.full((20, 60), 255, np.uint8)
+        self.assertEqual(rec.predict(img), "hi")
+        self.assertEqual(rec.model.generate.call_args.kwargs["num_beams"], 1)     # default = greedy
+        rec.predict(img, num_beams=4)
+        self.assertEqual(rec.model.generate.call_args.kwargs["num_beams"], 4)
+        self.assertEqual(pr.TROCR_GEN["num_beams"], 1)                            # shared constant untouched
+        import trocr_finetune as tf
+        self.assertEqual(tf.GEN.get("num_beams", 1), 1)                           # evaluation stays greedy
+
+
 class Export(unittest.TestCase):
     def test_pdf_bytes(self):
         pdf, replaced = export.make_pdf("Hello world .\n\nA second line, “quoted” – with a dash.\n" + "word " * 400)

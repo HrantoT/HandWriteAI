@@ -377,10 +377,51 @@ def draw_boxes(seg, color=(220, 30, 30), width=None):
 
 
 # ---------------------------------------------------------------- model inputs
-def crnn_input(crop):
+# Stroke width of IAM lines after the Part I pipeline (height 64), measured on 500 random train lines
+# with stroke_width(): median 2.85 px, 10th pct 1.92, 90th 4.46, 99th 5.87.
+IAM_STROKE_PX = 2.85
+THICK_STROKE_PX = 5.0          # "much thicker than IAM": above about the 95th percentile
+
+
+def stroke_width(gray):
+    """Average stroke width in px: 2 x ink area / ink outline length (Otsu ink). 0 for a blank image."""
+    gray = to_gray(gray)
+    if _is_flat(gray):
+        return 0.0
+    _, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    contours, _ = cv2.findContours(ink, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+    outline = sum(cv2.arcLength(c, True) for c in contours)
+    return float(2 * (ink > 0).sum() / outline) if outline else 0.0
+
+
+def stretch_contrast(gray, lo_pct=1, hi_pct=95):
+    """Linear stretch: the lo_pct percentile (darkest ink) -> 0, the hi_pct percentile (paper) -> 255."""
+    gray = to_gray(gray)
+    lo, hi = np.percentile(gray, [lo_pct, hi_pct])
+    if _is_flat(gray) or hi - lo < 10:
+        return gray.copy()
+    return np.clip((gray.astype(np.float32) - lo) * 255.0 / (hi - lo), 0, 255).astype(np.uint8)
+
+
+def enhance_line(line, target=IAM_STROKE_PX, thick=THICK_STROKE_PX, max_steps=3):
+    """App option for the CRNN (off by default; not used in any evaluation): stretch the contrast of a
+    height-64 line and, if its average stroke is much thicker than IAM (> thick px), thin it with a
+    3x3 erosion of the ink (each step makes strokes about 2 px thinner), aiming at the IAM median.
+    Returns (line, info) with the stroke width before and the number of erosion steps."""
+    out = stretch_contrast(line)
+    width, steps = stroke_width(out), 0
+    if width > thick:
+        steps = int(min(max_steps, max(1, round((width - target) / 2))))
+        out = cv2.dilate(out, np.ones((3, 3), np.uint8), iterations=steps)  # grey dilation = thinner dark ink
+    return out, {"stroke_px": round(width, 2), "thinning_steps": steps}
+
+
+def crnn_input(crop, enhance=False):
     """Crop -> float32 (64, W) in [-1, 1]: Part I pipeline (margin crop, height 64, width cap 1,600,
-    denoise OFF as agreed), then preprocessing.normalize."""
+    denoise OFF as agreed), then preprocessing.normalize. enhance=True adds enhance_line (app option)."""
     line = pp.preprocess_line(to_gray(crop), denoise_strength=None)
+    if enhance:
+        line, _ = enhance_line(line)
     return pp.normalize(line)
 
 

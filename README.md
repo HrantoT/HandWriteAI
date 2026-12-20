@@ -90,6 +90,10 @@ streamlit run app.py          # from the repository root; opens http://localhost
   removed before it goes to the model. "Tidy spacing before punctuation" (on by default) only changes the shown and
   downloaded text (`word .` -> `word.`); the raw model output is shown in an expander. "Use another photo" clears the
   upload without reloading the page.
+- The default model is TrOCR base handwritten (pretrained). App-only options, off by default and not used for any
+  reported score: "Beam search (slower)" for TrOCR (4 beams; the IAM evaluation keeps greedy decoding) and "Enhance
+  contrast / thin thick strokes" for the CRNN (contrast stretch per line; strokes thicker than 5 px at height 64 are
+  thinned by erosion; IAM train lines measure a median of 2.85 px). The results caption lists the options that are on.
 
 ## Run in Google Colab
 
