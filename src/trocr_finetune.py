@@ -105,11 +105,46 @@ def configure_model(model, tokenizer):
     return model
 
 
+def fix_meta_positional_embeddings(model, device=None):
+    """Rebuild TrOCRSinusoidalPositionalEmbedding tensors left on the meta device; returns how many
+    modules were repaired (0 when everything is already real, e.g. on older transformers).
+
+    Recent transformers (seen in 5.x on Colab) build the model on the meta device in from_pretrained.
+    The sinusoidal table `weights` is a plain tensor attribute made in __init__, not a parameter or a
+    checkpoint entry, so it stays on meta and model.to() never moves it; the first forward then fails
+    with "Cannot copy out of meta tensor". The table is deterministic, so it is rebuilt with the
+    module's own get_embedding() at the same size (same values as a normal init). Older versions also
+    register a `_float_tensor` buffer (value unused, only its device/dtype matter); a meta
+    one is replaced by a real tensor of the same shape."""
+    if device is None:
+        real = [p for p in model.parameters() if not p.is_meta]
+        device = real[0].device if real else torch.device("cpu")
+    fixed = 0
+    for m in model.modules():
+        if type(m).__name__ != "TrOCRSinusoidalPositionalEmbedding":
+            continue
+        repaired = False
+        w = getattr(m, "weights", None)
+        if isinstance(w, torch.Tensor) and w.is_meta:
+            m.weights = m.get_embedding(w.shape[0], m.embedding_dim, m.padding_idx).to(device)
+            repaired = True
+        for name, buf in list(m.named_buffers(recurse=False)):
+            if buf is not None and buf.is_meta:
+                m.register_buffer(name, torch.zeros(buf.shape, dtype=buf.dtype, device=device),
+                                  persistent=name not in m._non_persistent_buffers_set)
+                repaired = True
+        fixed += repaired
+    return fixed
+
+
 def load_pretrained(ckpt):
     """(model, processor) from a Hugging Face id or a local best/ folder (needs network for an id)."""
     from transformers import TrOCRProcessor, VisionEncoderDecoderModel
     processor = TrOCRProcessor.from_pretrained(ckpt)
     model = VisionEncoderDecoderModel.from_pretrained(ckpt)
+    n = fix_meta_positional_embeddings(model)
+    if n:
+        print(f"rebuilt {n} sinusoidal positional embedding(s) left on the meta device by from_pretrained")
     return configure_model(model, processor.tokenizer), processor
 
 
@@ -347,6 +382,7 @@ def train(cfg, resume=False, loader_fn=load_pretrained, stop_after=None):
     amp = cfg["fp16"] and device.type == "cuda"
     model, processor = loader_fn(cfg["base_checkpoint"])
     model.to(device)
+    fix_meta_positional_embeddings(model, device)
     train_ds = LineDataset(read_split(cfg["labels_csv"], "train", cfg["limit"]), cfg["image_dir"],
                            cfg["augment"], cfg["seed"])
     val_ds = LineDataset(read_split(cfg["labels_csv"], "validation", cfg["limit"]), cfg["image_dir"])
@@ -357,6 +393,7 @@ def train(cfg, resume=False, loader_fn=load_pretrained, stop_after=None):
     start, best_cer, log = 1, float("inf"), []
     if ckpt:
         model.load_state_dict(ckpt["model"])
+        fix_meta_positional_embeddings(model, device)
         opt.load_state_dict(ckpt["optimizer"])
         sched.load_state_dict(ckpt["scheduler"])
         scaler.load_state_dict(ckpt["scaler"])
@@ -432,6 +469,7 @@ def evaluate_test(out, results_dir=None, labels_csv=None, image_dir=None, loader
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, processor = loader_fn(str(out / "best"))
     model.to(device).eval()
+    fix_meta_positional_embeddings(model, device)
     rows = read_split(labels_csv, "test")
     images = [load_image(image_dir, p) for p, _ in rows]                 # loaded before timing
 

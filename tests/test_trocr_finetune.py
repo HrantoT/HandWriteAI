@@ -35,7 +35,8 @@ def tiny_model(vocab_size):
     enc = ViTConfig(image_size=32, patch_size=16, num_channels=3, hidden_size=32, num_hidden_layers=1,
                     num_attention_heads=2, intermediate_size=64)
     dec = TrOCRConfig(vocab_size=vocab_size, d_model=32, decoder_layers=1, decoder_attention_heads=2,
-                      decoder_ffn_dim=64, max_position_embeddings=160, pad_token_id=1, bos_token_id=0,
+                      decoder_ffn_dim=64, max_position_embeddings=160, use_learned_position_embeddings=False,
+                      pad_token_id=1, bos_token_id=0,
                       eos_token_id=2)
     return VisionEncoderDecoderModel(VisionEncoderDecoderConfig.from_encoder_decoder_configs(enc, dec))
 
@@ -174,6 +175,8 @@ class TrainResumeEvaluate(Base):
         self.assertEqual(set(a), {"model", "optimizer", "scheduler", "scaler", "epoch", "config",
                                   "best_cer", "log", "rng"})
         for k in a["model"]:
+            if k.endswith("embed_positions._float_tensor"):   # torch.FloatTensor(1): uninitialised memory,
+                continue                                      # only its device/dtype is used (transformers 4.x)
             torch.testing.assert_close(a["model"][k], b["model"][k], msg=k)
         self.assertEqual(a["scheduler"]["last_epoch"], b["scheduler"]["last_epoch"])
         self.assertEqual(a["scheduler"]["last_epoch"], 2 * 2)     # 5 lines, batch 2 -> 3 batches -> 2 steps/epoch
@@ -214,6 +217,73 @@ class TrainResumeEvaluate(Base):
         ft.train(make_cfg(self.tmp, out, limit=2, epochs=1), loader_fn=self.loader_fn)
         with self.assertRaises(SystemExit):
             ft.evaluate_test(out, self.tmp / "results")
+
+
+class MetaPositionalEmbedding(Base):
+    """from_pretrained in recent transformers leaves the sinusoidal table on the meta device."""
+
+    def sinusoidal(self, model):
+        mods = [m for m in model.modules() if type(m).__name__ == "TrOCRSinusoidalPositionalEmbedding"]
+        self.assertEqual(len(mods), 1)                    # tiny config uses sinusoidal positions, like stage-1
+        return mods[0]
+
+    def forward(self, model):
+        model.eval()
+        labels, _ = ft.encode_labels(self.processor.tokenizer, ["a cat ."], 128)
+        with torch.no_grad():
+            return model(pixel_values=torch.zeros(1, 3, 32, 32),
+                         decoder_input_ids=ft.decoder_inputs(model, labels)).logits
+
+    def test_meta_weights_rebuilt_and_forward_works(self):
+        model, _ = self.loader_fn(None)
+        emb = self.sinusoidal(model)
+        expected = emb.weights.clone()
+        reference = self.forward(model)
+        emb.weights = emb.weights.to("meta")                       # what from_pretrained leaves behind
+        for name, buf in list(emb.named_buffers(recurse=False)):   # older versions: _float_tensor
+            emb.register_buffer(name, torch.empty(buf.shape, device="meta"))
+        with self.assertRaises((NotImplementedError, RuntimeError)):
+            self.forward(model)
+        self.assertEqual(ft.fix_meta_positional_embeddings(model), 1)
+        self.assertFalse(emb.weights.is_meta)
+        self.assertTrue(all(not b.is_meta for b in emb.buffers()))
+        self.assertEqual(emb.weights.device, next(model.parameters()).device)
+        torch.testing.assert_close(emb.weights, expected, rtol=0, atol=0)     # same size, same values
+        torch.testing.assert_close(self.forward(model), reference)
+
+    def test_model_built_on_meta_device_then_loaded(self):
+        """Like from_pretrained in transformers 5.x: build under torch.device("meta"), then assign the
+        checkpoint tensors. The sinusoidal table is not in the checkpoint, so it stays on meta,
+        whatever transformers version is installed here."""
+        real, _ = self.loader_fn(None)
+        reference = self.forward(real)
+        with torch.device("meta"):
+            model = tiny_model(self.vocab_size)
+        ft.configure_model(model, self.processor.tokenizer)
+        state = {k: v for k, v in real.state_dict().items() if not k.endswith("_float_tensor")}
+        missing = model.load_state_dict(state, strict=False, assign=True).missing_keys
+        self.assertTrue(all(k.endswith("embed_positions._float_tensor") for k in missing), missing)
+        emb = self.sinusoidal(model)
+        self.assertTrue(emb.weights.is_meta)                       # the bug, reproduced
+        self.assertFalse(any(p.is_meta for p in model.parameters()))
+        with self.assertRaises((NotImplementedError, RuntimeError)):
+            self.forward(model)
+        self.assertEqual(ft.fix_meta_positional_embeddings(model), 1)
+        self.assertFalse(any(t.is_meta for t in [emb.weights, *model.buffers()]))
+        torch.testing.assert_close(emb.weights, self.sinusoidal(real).weights, rtol=0, atol=0)
+        torch.testing.assert_close(self.forward(model), reference)
+
+    def test_real_weights_left_untouched(self):
+        model, _ = self.loader_fn(None)
+        emb = self.sinusoidal(model)
+        weights = emb.weights
+        before = {k: v.clone() for k, v in model.state_dict().items()}
+        self.assertEqual(ft.fix_meta_positional_embeddings(model), 0)
+        self.assertIs(emb.weights, weights)
+        after = model.state_dict()
+        self.assertEqual(set(before), set(after))
+        for k in before:
+            torch.testing.assert_close(after[k], before[k], rtol=0, atol=0, msg=k)
 
 
 if __name__ == "__main__":
