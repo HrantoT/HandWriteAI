@@ -272,6 +272,98 @@ class ValidationDecode(Base):
         self.assertEqual(seen, {"use_cache": True, "grad": False})
 
 
+class ValidationDiagnostics(Base):
+    def setUp(self):
+        super().setUp()
+        make_data(self.tmp / "data")
+
+    def test_token_counts_and_length_stats(self):
+        ids = torch.tensor([[0, 5, 6, 2, 1, 1], [0, 5, 5, 5, 5, 5], [0, 2, 1, 1, 1, 1]])
+        self.assertEqual(ft.token_counts(ids, eos_id=2), [(3, True), (5, False), (1, True)])
+        triples = [("a", "abcd", "abcd"), ("b", "ab", "abababab"), ("c", "xy", "")]
+        st = ft.length_stats(triples, {"tokens": ft.token_counts(ids, 2)})
+        self.assertEqual(st, {"val_len_ratio": 12 / 8, "val_no_eos": 1, "val_empty": 1})
+
+    def test_teacher_forced_loss_is_token_weighted_training_loss(self):
+        model, proc = self.loader_fn(None)
+        ds = ft.LineDataset(ft.read_split(self.tmp / "data" / "labels_clean.csv", "validation"), self.tmp / "data")
+        cfg = {"seed": 42, "num_workers": 0, "max_target_tokens": 128, "batch_size": 8}
+        whole = ft.make_loader(ds, proc, cfg, False, batch_size=8)       # one batch
+        split = ft.make_loader(ds, proc, cfg, False, batch_size=1)
+        model.train()                                                   # must switch to eval itself
+        ref = float(ft.loss_on_batch(model.eval(), next(iter(whole)), torch.device("cpu")))
+        model.train()
+        self.assertAlmostEqual(ft.teacher_forced_loss(model, split, torch.device("cpu")), ref, places=5)
+        self.assertFalse(model.training)
+
+    def test_debug_output_log_and_predictions_csv(self):
+        out = self.tmp / "dbg"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            _, log = ft.train(make_cfg(self.tmp, out, epochs=1, debug_val=2), loader_fn=self.loader_fn)
+        text = buf.getvalue()
+        self.assertIn("[debug-val] generation settings:", text)
+        self.assertIn("learned positions: False", text)
+        self.assertRegex(text, r"decoding check on \d+ lines: cache vs no cache differ in 0, "
+                               r"generated vs teacher-forced argmax differ in 0")
+        self.assertEqual(text.count("      REF : "), 2)
+        self.assertEqual(text.count("      PRED: "), 2)
+        self.assertIn("validation diagnostics: loss ", text)
+        for k in ("val_loss", "val_len_ratio", "val_no_eos", "val_empty"):
+            self.assertIn(k, log[0])
+        with open(out / "val_predictions_epoch1.csv", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(sum(r["eos"] == "False" for r in rows), log[0]["val_no_eos"])
+        with open(out / "training_log.csv", encoding="utf-8") as f:
+            self.assertIn("val_loss", next(csv.reader(f)))
+
+    def test_no_debug_output_by_default(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ft.train(make_cfg(self.tmp, self.tmp / "quiet", epochs=1), loader_fn=self.loader_fn)
+        self.assertNotIn("[debug-val]", buf.getvalue())
+        self.assertEqual(ft.parse_args([]).debug_val, 0)
+
+    def test_no_eos_flagged_when_max_new_tokens_reached(self):
+        model, proc = self.loader_fn(None)
+        ds = ft.LineDataset(ft.read_split(self.tmp / "data" / "labels_clean.csv", "validation"), self.tmp / "data")
+        dl = ft.make_loader(ds, proc, {"seed": 42, "num_workers": 0, "max_target_tokens": 128, "batch_size": 8},
+                            False, batch_size=3)
+        with mock.patch.dict(ft.GEN, max_new_tokens=1), mock.patch.object(model.generation_config, "eos_token_id", 4):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                s = ft.run_validation(model, proc, dl, torch.device("cpu"), debug_n=3)
+        self.assertEqual(s["val_no_eos"], 3)                   # token 4 (<mask>) never generated
+        self.assertEqual(buf.getvalue().count("NO EOS (stopped at max_new_tokens 1)"), 3)
+
+    def test_val_only_best_and_last_never_test(self):
+        out = self.tmp / "vo"
+        ft.train(make_cfg(self.tmp, out), loader_fn=self.loader_fn)
+        for which in ("best", "last"):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                loader = self.loader_fn if which == "last" else ft.load_pretrained   # best/ is a local folder
+                s = ft.validate_checkpoint(out, which, debug_n=1, loader_fn=loader)
+            self.assertIn("val_cer", s)
+            self.assertTrue((out / f"val_predictions_{which}.csv").is_file())
+            self.assertIn("[debug-val]", buf.getvalue())
+        self.assertFalse((self.tmp / "results").exists())       # no test results written
+        self.assertEqual(ft.parse_args(["--val-only", "last"]).val_only, "last")
+
+    def test_old_log_header_kept(self):
+        path = self.tmp / "old_log.csv"
+        old = ["epoch", "train_loss", "val_cer", "val_wer", "val_cer_norm", "val_wer_norm", "lr", "seconds",
+               "improved"]
+        path.write_text(",".join(old) + "\n1,1.0,0.5,0.6,0.5,0.6,1e-5,10,True\n", encoding="utf-8")
+        ft.append_log(path, {**dict.fromkeys(ft.LOG_FIELDS, 0), "epoch": 2})
+        with open(path, encoding="utf-8") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[0], old)
+        self.assertEqual([r[0] for r in rows[1:]], ["1", "2"])
+        self.assertTrue(all(len(r) == len(old) for r in rows))
+
+
 class TrainResumeEvaluate(Base):
     def setUp(self):
         super().setUp()

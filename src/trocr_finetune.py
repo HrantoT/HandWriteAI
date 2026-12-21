@@ -15,6 +15,13 @@ Kind: FINE-TUNED by us, starting from the pre-trained-only checkpoint microsoft/
 
     python src/trocr_finetune.py [--out DIR] [--resume] [--epochs 4] [--augment] [--limit N] [--no-test]
     python src/trocr_finetune.py --out DIR --eval-only        # score best/ on the IAM test split
+    python src/trocr_finetune.py --out DIR --val-only best --debug-val 10   # diagnose a checkpoint on validation
+
+Validation diagnostics (every epoch, validation split only): teacher-forced validation loss (same loss as
+training, eval mode), predicted/reference length ratio, lines with no EOS within max_new_tokens, empty
+predictions; predictions saved to <out>/val_predictions_epoch<N>.csv. --debug-val N also prints N
+predictions next to their references, the generation settings and a decoding consistency check
+(cache vs no cache vs teacher-forced argmax) on the first validation batch.
 
 --limit N uses the first N train and N validation lines (smoke runs) and never touches test.
 
@@ -58,11 +65,12 @@ LABELS_CSV = ROOT / "dataset" / "iam" / "labels_clean.csv"
 IMAGE_DIR = ROOT / "dataset" / "iam"
 COLAB_OUT = Path("/content/drive/MyDrive/HandWriteAI_checkpoints/trocr_ft")
 LOG_FIELDS = ["epoch", "train_loss", "val_cer", "val_wer", "val_cer_norm", "val_wer_norm", "lr",
-              "seconds", "improved"]
+              "seconds", "improved", "val_loss", "val_len_ratio", "val_no_eos", "val_empty"]
 PROGRESS_EVERY = 50                     # optimizer steps between progress lines
 VAL_PROGRESS_EVERY = 100                # validation lines between progress lines
 SPLIT_KEYS = ("batch_size", "grad_accum")  # micro-batch / accum: may change on resume, product fixed
-RUNTIME_KEYS = ("out", "num_workers", "results_dir", "labels_csv", "image_dir", "eval_batch_size", "no_test")
+RUNTIME_KEYS = ("out", "num_workers", "results_dir", "labels_csv", "image_dir", "eval_batch_size", "no_test",
+                "debug_val")
 INPUT_DESC = "original line images, PIL grayscale -> RGB, TrOCR processor (384x384), no other preprocessing"
 
 
@@ -83,7 +91,7 @@ def build_config(a):
             "max_target_tokens": a.max_target_tokens, "augment": a.augment, "limit": a.limit,
             "generation": GEN, "out": str(a.out or default_out()), "num_workers": a.num_workers,
             "results_dir": str(a.results_dir), "labels_csv": str(a.labels_csv), "image_dir": str(a.image_dir),
-            "eval_batch_size": a.eval_batch_size, "no_test": a.no_test}
+            "eval_batch_size": a.eval_batch_size, "no_test": a.no_test, "debug_val": a.debug_val}
 
 
 def seed_everything(seed):
@@ -340,25 +348,46 @@ def train_epoch(model, loader, opt, sched, scaler, device, cfg, amp=False, progr
     return float(np.mean(losses)), n_trunc
 
 
-def generate_texts(model, processor, pixel_values, device):
+def generate_ids(model, pixel_values, device, use_cache=True):
+    """Greedy decoding (GEN), no gradients; token ids including the decoder start token."""
+    with torch.no_grad():
+        return model.generate(pixel_values.to(device), use_cache=use_cache, **GEN)
+
+
+def generate_texts(model, processor, pixel_values, device, use_cache=True, return_ids=False):
     """Greedy decoding (GEN), no gradients, with the decoder key/value cache (use_cache does not
     change the output, only the speed). Callers put the model in eval mode (not done here, so the
     timed test loop does not pay for it)."""
-    with torch.no_grad():
-        ids = model.generate(pixel_values.to(device), use_cache=True, **GEN)
-    return [t.strip() for t in processor.batch_decode(ids, skip_special_tokens=True)]
+    ids = generate_ids(model, pixel_values, device, use_cache)
+    texts = [t.strip() for t in processor.batch_decode(ids, skip_special_tokens=True)]
+    return (texts, ids) if return_ids else texts
 
 
-def predict_loader(model, processor, loader, device, label="validation", progress_every=VAL_PROGRESS_EVERY):
+def token_counts(ids, eos_id):
+    """[(generated tokens up to and including the first EOS, EOS produced?)] per row; the decoder start
+    token (column 0) is not counted."""
+    out = []
+    for row in ids[:, 1:].tolist():
+        out.append((row.index(eos_id) + 1, True) if eos_id in row else (len(row), False))
+    return out
+
+
+def predict_loader(model, processor, loader, device, label="validation", progress_every=VAL_PROGRESS_EVERY,
+                   stats=None):
     """[(file, reference, prediction)], greedy decoding, fp32. Prints the batch size and device first,
-    then a line every progress_every lines (0 = never)."""
+    then a line every progress_every lines (0 = never). If stats is a dict, stats["tokens"] gets
+    token_counts() of every line."""
     model.eval()
     n, bs = len(loader.dataset), loader.batch_size
     print(f"  {label}: {n} lines, batch size {bs}, device {device}, greedy max_new_tokens "
           f"{GEN['max_new_tokens']}", flush=True)
     out, t0, shown = [], time.time(), 0
+    eos = model.generation_config.eos_token_id
     for b in loader:
-        out += list(zip(b["files"], b["texts"], generate_texts(model, processor, b["pixel_values"], device)))
+        texts, ids = generate_texts(model, processor, b["pixel_values"], device, return_ids=True)
+        out += list(zip(b["files"], b["texts"], texts))
+        if stats is not None:
+            stats.setdefault("tokens", []).extend(token_counts(ids, eos))
         if progress_every and len(out) // progress_every > shown and len(out) < n:
             shown = len(out) // progress_every
             print(f"  {label} {len(out)}/{n} lines  {time.time() - t0:.0f}s elapsed  (batch size {bs})",
@@ -369,6 +398,118 @@ def predict_loader(model, processor, loader, device, label="validation", progres
 def val_scores(triples):
     rows = [ev.score_pair(ref, pred) for _, ref, pred in triples]
     return {f"val_{k}{s}": ev.micro(rows, v, k) for k in ("cer", "wer") for v, s in (("raw", ""), ("norm", "_norm"))}
+
+
+def teacher_forced_loss(model, loader, device):
+    """Validation loss exactly as in training (loss_on_batch, fp32, eval mode, no gradients), weighted
+    by label tokens. Falls while CER rises -> decoding problem; rises with CER -> overfitting."""
+    model.eval()
+    total, n_tok = 0.0, 0
+    with torch.no_grad():
+        for b in loader:
+            k = int((b["labels"] != -100).sum())
+            total += float(loss_on_batch(model, b, device)) * k
+            n_tok += k
+    return total / max(n_tok, 1)
+
+
+def length_stats(triples, stats):
+    """Predicted / reference length (characters, whole split), lines with no EOS, empty predictions."""
+    ref_chars = sum(len(r) for _, r, _ in triples)
+    tokens = stats.get("tokens", [])
+    return {"val_len_ratio": sum(len(p) for _, _, p in triples) / max(ref_chars, 1),
+            "val_no_eos": sum(not e for _, e in tokens),
+            "val_empty": sum(not p for _, _, p in triples)}
+
+
+def save_val_predictions(path, triples, stats):
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["image_file", "reference", "prediction", "generated_tokens", "eos"])
+        tokens = stats.get("tokens") or [("", "")] * len(triples)
+        w.writerows((fn, ref, pred, n, e) for (fn, ref, pred), (n, e) in zip(triples, tokens))
+
+
+def generation_settings(model):
+    """The settings generate() and the decoder actually use (printed by --debug-val)."""
+    gc, c = model.generation_config, model.config
+    dec = model.decoder.config
+    pe = [m for m in model.modules() if "PositionalEmbedding" in type(m).__name__]
+    table = ""
+    if pe:
+        w = getattr(pe[0], "weights", None)
+        if w is None:
+            w = getattr(pe[0], "weight", None)
+        table = (f"{type(pe[0]).__name__} {tuple(w.shape)} {w.dtype} on {w.device}"
+                 if isinstance(w, torch.Tensor) else type(pe[0]).__name__)
+    return {"config decoder_start/eos/pad": (c.decoder_start_token_id, c.eos_token_id, c.pad_token_id),
+            "generation_config decoder_start/eos/pad/bos": (gc.decoder_start_token_id, gc.eos_token_id,
+                                                           gc.pad_token_id, gc.bos_token_id),
+            "generation_config max_length/no_repeat_ngram/repetition_penalty/length_penalty":
+                (gc.max_length, gc.no_repeat_ngram_size, gc.repetition_penalty, gc.length_penalty),
+            "GEN (passed to generate)": GEN, "use_cache": True,
+            "learned positions": dec.use_learned_position_embeddings, "positional table": table,
+            "scale_embedding": dec.scale_embedding, "model dtype": next(model.parameters()).dtype}
+
+
+def decoding_check(model, batch, device):
+    """On one batch: greedy with cache vs without cache, and generated tokens vs the argmax of a
+    teacher-forced forward pass over the generated sequence (the training path). Returns the number of
+    rows that differ for each comparison (0 / 0 expected)."""
+    model.eval()
+    pv = batch["pixel_values"]
+    a = generate_ids(model, pv, device, use_cache=True)
+    b = generate_ids(model, pv, device, use_cache=False)
+    same_shape = a.shape == b.shape
+    cache_diff = int((a != b).any(dim=1).sum()) if same_shape else len(a)
+    with torch.no_grad():
+        logits = model(pixel_values=pv.to(device), decoder_input_ids=a[:, :-1]).logits
+    eos, pad = model.generation_config.eos_token_id, model.generation_config.pad_token_id
+    tf, gen = logits.argmax(-1), a[:, 1:]
+    tf_diff = 0
+    for r, (n, _) in enumerate(token_counts(a, eos)):            # compare up to the first EOS only
+        tf_diff += bool((tf[r, :n] != gen[r, :n]).any())
+    return {"rows": len(a), "cache_vs_no_cache": cache_diff, "generated_vs_teacher_forced": tf_diff,
+            "pad_id": pad}
+
+
+def debug_report(model, triples, stats, batch, device, n):
+    """--debug-val N: settings, decoding check and N predictions next to their references."""
+    print("  [debug-val] generation settings:", flush=True)
+    for k, v in generation_settings(model).items():
+        print(f"    {k}: {v}")
+    chk = decoding_check(model, batch, device)
+    print(f"  [debug-val] decoding check on {chk['rows']} lines: cache vs no cache differ in "
+          f"{chk['cache_vs_no_cache']}, generated vs teacher-forced argmax differ in "
+          f"{chk['generated_vs_teacher_forced']} (0 and 0 expected)")
+    tokens = stats.get("tokens") or [(None, None)] * len(triples)
+    idx = sorted(set(np.linspace(0, len(triples) - 1, num=min(n, len(triples))).round().astype(int).tolist()))
+    print(f"  [debug-val] {len(idx)} validation predictions (REF / PRED, chars, generated tokens):")
+    for i in idx:
+        fn, ref, pred = triples[i]
+        ntok, eos = tokens[i]
+        flag = "" if eos in (True, None) else f"  NO EOS (stopped at max_new_tokens {GEN['max_new_tokens']})"
+        print(f"    {fn}  ref {len(ref)} ch, pred {len(pred)} ch, {ntok} tokens{flag}")
+        print(f"      REF : {ref}")
+        print(f"      PRED: {pred}", flush=True)
+
+
+def run_validation(model, processor, val_dl, device, debug_n=0, pred_csv=None):
+    """Validation scores + diagnostics (validation split only); optional debug printout."""
+    stats = {}
+    triples = predict_loader(model, processor, val_dl, device, stats=stats)
+    scores = {**val_scores(triples), "val_loss": teacher_forced_loss(model, val_dl, device),
+              **length_stats(triples, stats)}
+    if pred_csv:
+        save_val_predictions(pred_csv, triples, stats)
+    if debug_n:
+        debug_report(model, triples, stats, next(iter(val_dl)), device, debug_n)
+    return scores
+
+
+def diagnostics_line(s):
+    return (f"  validation diagnostics: loss {s['val_loss']:.4f} (teacher-forced), pred/ref length "
+            f"{s['val_len_ratio']:.2f}, no EOS {s['val_no_eos']}, empty {s['val_empty']}")
 
 
 # ---------------------------------------------------------------- files
@@ -406,9 +547,14 @@ def save_best(folder, model, processor, info):
 
 
 def append_log(path, row):
+    """A log started by an older version keeps its header (new columns are then only in last.pt)."""
     new = not Path(path).exists()
+    fields = LOG_FIELDS
+    if not new:
+        with open(path, encoding="utf-8", newline="") as f:
+            fields = next(csv.reader(f), None) or LOG_FIELDS
     with open(path, "a", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=LOG_FIELDS, lineterminator="\n")
+        w = csv.DictWriter(f, fieldnames=fields, lineterminator="\n", extrasaction="ignore")
         if new:
             w.writeheader()
         w.writerow(row)
@@ -490,7 +636,8 @@ def train(cfg, resume=False, loader_fn=load_pretrained, stop_after=None):
         loss, n_trunc = train_epoch(model, make_loader(train_ds, processor, cfg, True, epoch), opt, sched,
                                     scaler, device, cfg, amp)
         t_train = time.time() - t0
-        scores = val_scores(predict_loader(model, processor, val_dl, device))
+        scores = run_validation(model, processor, val_dl, device, cfg.get("debug_val", 0),
+                                out / f"val_predictions_epoch{epoch}.csv")
         t_val = time.time() - t0 - t_train
         improved = scores["val_cer"] < best_cer
         best_cer = min(best_cer, scores["val_cer"])
@@ -502,6 +649,7 @@ def train(cfg, resume=False, loader_fn=load_pretrained, stop_after=None):
               f"WER {scores['val_wer']:.4f}  lr {row['lr']:.2e}  {row['seconds']:.0f}s"
               f"{'  *best' if improved else ''}" + (f"  ({n_trunc} labels truncated)" if n_trunc else ""),
               flush=True)
+        print(diagnostics_line(scores), flush=True)
         print(f"  epoch {epoch} timing: train {t_train:.0f}s, validation {t_val:.0f}s "
               f"({len(val_ds) / max(t_val, 1e-9):.2f} lines/s)", flush=True)
         if improved:
@@ -514,6 +662,31 @@ def train(cfg, resume=False, loader_fn=load_pretrained, stop_after=None):
             break
     plot_curve(log, out / "training_curve.png")
     return cfg, log
+
+
+def validate_checkpoint(out, which="best", debug_n=10, cfg_over=None, loader_fn=load_pretrained):
+    """--val-only: validation scores + diagnostics of <out>/best or <out>/last.pt, no training, never test.
+    Writes <out>/val_predictions_<which>.csv."""
+    out = Path(out)
+    ckpt = load_last(out / "last.pt")
+    cfg = {**ckpt["config"], **(cfg_over or {})}
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if which == "best":
+        model, processor = loader_fn(str(out / "best"))
+        epoch = json.loads((out / "best" / "best_info.json").read_text(encoding="utf-8"))["epoch"]
+    else:
+        model, processor = loader_fn(cfg["base_checkpoint"])
+        model.load_state_dict(ckpt["model"])
+        epoch = ckpt["epoch"]
+    model.to(device).eval()
+    fix_meta_positional_embeddings(model, device)
+    val_ds = LineDataset(read_split(cfg["labels_csv"], "validation", cfg["limit"]), cfg["image_dir"])
+    val_dl = make_loader(val_ds, processor, cfg, False, batch_size=cfg["eval_batch_size"])
+    print(f"validation only: {which} (epoch {epoch}), device {device}")
+    s = run_validation(model, processor, val_dl, device, debug_n, out / f"val_predictions_{which}.csv")
+    print(f"{which} (epoch {epoch}): val CER {s['val_cer']:.4f}  WER {s['val_wer']:.4f}")
+    print(diagnostics_line(s))
+    return s
 
 
 # ---------------------------------------------------------------- test evaluation
@@ -587,6 +760,11 @@ def parse_args(argv=None):
     ap.add_argument("--out", type=Path, default=None, help=f"checkpoint folder (default: {COLAB_OUT} in Colab, models/trocr_ft locally)")
     ap.add_argument("--resume", action="store_true", help="continue from <out>/last.pt")
     ap.add_argument("--eval-only", action="store_true", help="only score <out>/best on the test split")
+    ap.add_argument("--val-only", choices=["best", "last"], default=None,
+                    help="only validate <out>/best or <out>/last.pt with diagnostics (never test)")
+    ap.add_argument("--debug-val", type=int, default=0, metavar="N",
+                    help="print N validation predictions next to references, generation settings and a "
+                         "decoding check (every epoch; 10 with --val-only unless given)")
     ap.add_argument("--no-test", action="store_true", help="do not evaluate on test after training")
     ap.add_argument("--stop-after", type=int, default=None, help="stop after this epoch (resume later)")
     ap.add_argument("--limit", type=int, default=None, help="first N train / N validation lines (no test)")
@@ -618,6 +796,9 @@ def main(argv=None):
     cfg = build_config(a)
     print(f"micro-batch {a.batch_size} x accum {a.grad_accum} = effective batch {a.batch_size * a.grad_accum}; "
           f"PYTORCH_CUDA_ALLOC_CONF={os.environ.get('PYTORCH_CUDA_ALLOC_CONF', '')}")
+    if a.val_only:
+        over = {k: cfg[k] for k in ("labels_csv", "image_dir", "eval_batch_size", "num_workers")}
+        return validate_checkpoint(cfg["out"], a.val_only, a.debug_val or 10, over)
     if a.eval_only:
         return evaluate_test(cfg["out"], cfg["results_dir"], cfg["labels_csv"], cfg["image_dir"])
     cfg, log = train(cfg, a.resume, stop_after=a.stop_after)
