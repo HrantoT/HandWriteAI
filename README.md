@@ -1,107 +1,112 @@
 # HandWrite AI
 
-Handwriting recognition for English text, built as a university machine learning project.
-The goal is to turn a photograph of handwritten text into editable digital text.
+Turn a photo of English handwriting into editable text. A university deep-learning project that compares four recognisers on the same lines and ships a small web app.
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/HrantoT/HandWriteAI/blob/main/notebooks/HandWriteAI_Part1_Colab.ipynb)
+[![Part I notebook](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/HrantoT/HandWriteAI/blob/main/notebooks/HandWriteAI_Part1_Colab.ipynb)
+[![Part II notebook](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/HrantoT/HandWriteAI/blob/main/notebooks/HandWriteAI_Part2_Colab.ipynb)
 
+Author: Hrant Tevosyan, French University in Armenia (IMA, 3rd year). Instructor: Varazdat Avetisyan.
 
-## Status
+## Results
 
-| Part | Content | Status |
-|---|---|---|
-| I | Data collection, cleaning, preprocessing, EDA | Done for IAM-line (see notebook) |
-| I | Library of Congress scraping | Attempted, blocked by the site (HTTP 403 / bot check); no data collected |
-| I | Wikisource scraping (test-only, page-level labels) | Script written (`src/scrape_wikisource.py`, MediaWiki API); tested with mocked responses only; no data collected yet |
-| I | Smartphone test set | Not made yet |
-| II | Tesseract, CRNN + BiLSTM + CTC, TrOCR, fine-tuned TrOCR, evaluation | Not started |
-| II | Streamlit app | First version (`app.py`): CRNN, pretrained TrOCR, Tesseract; line splitting is a heuristic, not evaluated on full pages |
+Scored once on the 2,915 IAM-line test lines (raw text, greedy decoding for the neural models, 95% bootstrap confidence intervals in `results/summary.csv`).
 
-## Data
+| Model | Kind | CER (raw) | WER (raw) | Median time per line |
+|---|---|---|---|---|
+| Tesseract | pretrained, off the shelf | 0.5629 | 0.9145 | 0.425 s (Windows 10 CPU) |
+| CRNN + BiLSTM + CTC | trained from scratch by us | 0.0729 | 0.2441 | 0.0165 s (Tesla T4) |
+| TrOCR base handwritten | pretrained release, already fine-tuned on IAM by Microsoft | 0.0472 | 0.1164 | 0.209 s (Tesla T4) |
+| TrOCR fine-tuned by us | fine-tuned from `trocr-base-stage1` | not scored | not scored | not measured |
 
-- **Teklia/IAM-line** (Hugging Face), 10,373 text lines: 6,482 train / 976 validation / 2,915 test. The dataset card lists the MIT licence.
-- The dataset is **not stored in this repository**. `src/scraping.py --collect` downloads it through the Hugging Face `datasets` API.
-- IAM-line has no writer IDs, so writer independence of its splits is unverified. The original IAM website was unreachable when checked, so its licence and registration terms were not verified.
+CER is character error rate and WER is word error rate (lower is better).
+
+Read these with care:
+
+- The released TrOCR was already fine-tuned on IAM by Microsoft, so its score may be optimistic.
+- Timings come from different machines and should not be compared directly.
+- Our own TrOCR fine-tuning did not work: four epochs gave a best validation CER of 0.4453 (epoch 2), then 0.6518 and 0.5612. The cause was not found, and it has no test score.
+- The Wikisource test set (70 pages) was collected and cleaned but never scored.
+
+## The demo app
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Upload a photo of handwriting. The app finds the page, splits it into lines with a simple method (not a trained detector), reads each line with the model you choose (TrOCR by default, CRNN, or Tesseract) and gives you the text with `.txt` and PDF downloads. Uploads stay in memory.
+
+- The CRNN weights are not in this repository (the file is about 142 MiB, above GitHub's 100 MiB limit). Put your own `best.pt` at `models/crnn/best.pt`, or train one (see below). The CRNN also needs `dataset/processed/vocab.json`, which `python src/data_cleaning.py --clean` writes (after `python src/scraping.py --collect`). TrOCR downloads from Hugging Face on first use.
+- Tesseract needs the Tesseract engine installed on your computer.
+- The app was tried on three photos of one writer only. The CRNN struggles on squared paper and uneven light, because it was trained only on IAM scans.
 
 ## Repository layout
 
 ```
-HandWriteAI/
-  notebooks/HandWriteAI_Part1_Colab.ipynb   Self-contained Part I notebook (runs in Google Colab)
-  src/
-    scraping.py        source checks + IAM-line download
-    data_cleaning.py   inspection and cleaning
-    preprocessing.py   image preprocessing, line segmentation, vocabulary helpers
-    eda.py             exploratory data analysis charts
-    view_samples.py    figure of flagged / widest / typical lines
-    scrape_loc.py      Library of Congress scraper (blocked by the site so far)
-    scrape_wikisource.py  Wikisource scans + transcriptions via the MediaWiki API (test-only, page-level);
-                          one folder per work in dataset/wikisource/<work>/, combined labels_clean.csv
-  requirements.txt
+app.py                         Streamlit demo app
+src/
+  scraping.py                  IAM-line download from Hugging Face
+  data_cleaning.py             inspection and cleaning
+  preprocessing.py             image preprocessing and vocabulary helpers
+  eda.py, view_samples.py      exploratory charts
+  scrape_wikisource.py         Wikisource test set via the MediaWiki API
+  scrape_loc.py                Library of Congress scraper (blocked by the site, no data)
+  crnn.py, training.py         CRNN + BiLSTM + CTC model and training
+  tesseract_baseline.py        Tesseract baseline
+  trocr_finetune.py            TrOCR fine-tuning and validation diagnostics
+  evaluation.py                CER, WER, timing, bootstrap intervals
+  merge_results.py             merge result files into results/summary.csv
+  segmentation.py, prediction.py, export.py   app pipeline
+tests/                         unit tests (no network needed)
+notebooks/                     Part I and Part II Colab notebooks
+results/                       summary.csv, per-model JSON, CRNN training log, figures, predictions
+config/                        Wikisource page lists
 ```
 
-## Run locally
+## Reproduce
 
 ```bash
 python -m venv .venv
-# Windows PowerShell:  .venv\Scripts\Activate.ps1      macOS/Linux:  source .venv/bin/activate
+# Windows PowerShell: .venv\Scripts\Activate.ps1      macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 
-python src/scraping.py --check
+# Data (IAM-line is downloaded, not stored here)
 python src/scraping.py --collect
 python src/data_cleaning.py --clean
 python src/preprocessing.py --run --no-denoise
-python src/eda.py
 
-# Wikisource test set (test-only, page-level labels)
-python src/scrape_wikisource.py --check --contact <contact>
-python src/scrape_wikisource.py --find "handwritten" --contact <contact>
-python src/scrape_wikisource.py --collect "Index:<title>" --max-pages 40 --contact <contact>
-python src/scrape_wikisource.py --clean
+# Models (GPU recommended; the CRNN took about 51 minutes on a Colab T4)
+python src/training.py --out models/crnn
+python src/tesseract_baseline.py --split test
+python src/trocr_finetune.py --out <folder> --epochs 4
 
-# Run tests (mocked, no network)
-python -m pytest tests -q
+# Tests
+pytest
 ```
 
-## Run the app
+The notebooks run the same steps in Google Colab.
 
-```bash
-pip install -r requirements.txt
-streamlit run app.py          # from the repository root; opens http://localhost:8501
-```
+## How the models are scored
 
-- Upload a jpg/png photo of handwritten English text, pick a model, get the text per line, an editable text box,
-  and `.txt` / PDF downloads. Uploads stay in memory (not written to disk); the app listens on localhost only
-  (`.streamlit/config.toml`).
-- **CRNN (trained from scratch):** put the checkpoint written by `src/training.py` at `models/crnn/best.pt`
-  (from Colab: `MyDrive/HandWriteAI_checkpoints/crnn/best.pt`), or set `HANDWRITE_CRNN_CHECKPOINT` to its path.
-  It also needs `dataset/processed/vocab.json` (`python src/data_cleaning.py --clean`). `models/` is git-ignored:
-  never commit checkpoints.
-- **TrOCR base handwritten (pretrained):** `microsoft/trocr-base-handwritten` is downloaded by `transformers` on first
-  use (about 1.3 GB).
-- **Tesseract (pretrained):** needs the Tesseract binary on PATH, at `C:\Program Files\Tesseract-OCR\tesseract.exe`,
-  or in `TESSERACT_CMD`.
-- Line splitting (`src/segmentation.py`) is a simple heuristic: find the paper and crop away the table, flatten shadows
-  (divide by a blurred copy), Otsu threshold, ignore light-coloured grid/ruling, remove long thin lines and specks, then
-  a horizontal projection profile. If the boxes look wrong (the app warns when one "line" covers most of the image),
-  use the manual crop sliders; tick "Treat whole image as a single line" for a photo of one line. It was checked on
-  synthetic images only; results on full pages were not evaluated; report scores come from IAM line images only.
-- Each line crop has tall thin bars touching its left/right edge (a table or paper edge) and dark border columns
-  removed before it goes to the model. "Tidy spacing before punctuation" (on by default) only changes the shown and
-  downloaded text (`word .` -> `word.`); the raw model output is shown in an expander. "Use another photo" clears the
-  upload without reloading the page.
-- The default model is TrOCR base handwritten (pretrained). App-only options, off by default and not used for any
-  reported score: "Beam search (slower)" for TrOCR (4 beams; the IAM evaluation keeps greedy decoding) and "Enhance
-  contrast / thin thick strokes" for the CRNN (contrast stretch per line; strokes thicker than 5 px at height 64 are
-  thinned by erosion; IAM train lines measure a median of 2.85 px). The results caption lists the options that are on.
+- CER is the character-level Levenshtein distance divided by the number of reference characters. WER is the same on words.
+- Raw scoring only normalises Unicode and whitespace. Normalised scoring also lowercases and removes punctuation. Both are reported.
+- Scores are micro-averaged over all lines, with 95% bootstrap intervals (1,000 resamples, fixed seed).
+- Time is seconds per line at batch size 1 after one warm-up call, with model loading excluded.
+- Training and fine-tuning use IAM-line train only. Model choices use the validation split. The test split is scored once.
 
-## Run in Google Colab
+## Data and licences
 
-Open the notebook with the badge above and choose *Runtime → Run all*. The notebook is self-contained (it installs what it needs and downloads the dataset itself); the scripts in `src/` contain the same code as standalone scripts.
+- IAM-line (`Teklia/IAM-line` on Hugging Face), 10,373 lines, cleaned to 10,371: 6,480 train, 976 validation, 2,915 test. The dataset card lists the MIT licence. It is not stored in this repository.
+- IAM has no writer identifiers in this copy, so writer independence of the splits is unverified.
+- Wikisource pages are CC BY-SA and are not redistributed here.
 
-## Key Part I decisions
+## Limitations
 
-- Cleaning removes only provably wrong rows (2 of 10,373); everything else is flagged and kept.
-- Vocabulary (79 characters, case preserved) is built from the train split only.
-- CLAHE and denoising are off for IAM lines (measured: CLAHE lowered contrast-to-noise from 15.19 to 9.58; denoising gave +3.7% at a large time cost). Deskew is off because 94.3% of sampled lines are within ±0.5°.
-- Final pipeline: grayscale, horizontal margin crop, resize to height 64 with a 1,600 px width cap, scaling to [-1, 1].
+- The fine-tuned TrOCR has no usable result and no test score.
+- No independent test was run: the Wikisource pages were not scored and the phone photos are only illustrations.
+- One training run per model, with settings not tuned.
+- The app's line splitting is a simple method and fails on noisy backgrounds.
+
+## Report
+
+The full report (APA 7) is part of the course submission.
